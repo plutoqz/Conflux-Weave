@@ -164,19 +164,8 @@ class VerifiedWorkflowExecutorAdapter:
                     max_subquestions=max_subquestions,
                     document_ids=document_ids or None,
                 )
-            evidence_refs = tuple(
-                f"sq{sub_index}-{item.evidence_id}"
-                for sub_index, subrun in enumerate(result.subruns, 1)
-                for item in subrun.evidence
-            )
-            evidence_records = tuple(
-                {
-                    **asdict(item),
-                    "evidence_id": f"sq{sub_index}-{item.evidence_id}",
-                }
-                for sub_index, subrun in enumerate(result.subruns, 1)
-                for item in subrun.evidence
-            )
+            evidence_refs = tuple(item.evidence_id for item in result.evidence)
+            evidence_records = tuple(asdict(item) for item in result.evidence)
             retrieval_rounds = len(result.subruns)
         else:
             raise ValueError(f"unsupported research task kind: {task_kind}")
@@ -338,10 +327,11 @@ class DurableResearchRuntime:
         # Single agent worst case (W2a.2, no-degrade): query planning 1 + 3 queries ×
         # (embedding + rerank) 6 + draft + verify (+ verifier repair) + claim repair +
         # re-verify (+ repair) + distill + writer ×3 (attempts) + audit ×3 ≤ 23;
-        # frozen at 23. Deep research is batch-opaque: the ceiling counts observable
+        # frozen at 23. A managed worker can repair and reverify with the writer off.
+        # Deep research is batch-opaque: the ceiling counts observable
         # boundary calls (snapshot fetches + engine batch), not internal engine calls.
         provider_call_limit = 23 if task_kind == VERIFIED_RESEARCH_TASK else (
-            32 if task_kind == DEEP_RESEARCH_TASK else 2 + 6 * max_subquestions
+            32 if task_kind == DEEP_RESEARCH_TASK else 2 + 9 * max_subquestions
         )
         # Deep research uses one engine retrieval boundary plus up to five local
         # facet queries so compound questions do not collapse onto one topic.

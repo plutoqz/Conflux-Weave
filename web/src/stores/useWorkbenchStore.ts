@@ -23,6 +23,8 @@ export interface GlobalBackgroundTask {
 interface WorkbenchState {
   section: SectionType;
   setSection: (section: SectionType) => void;
+  libraryEntry: "documents" | "papers" | "import";
+  setLibraryEntry: (entry: "documents" | "papers" | "import") => void;
 
   theme: "light" | "dark";
   toggleTheme: () => void;
@@ -67,7 +69,8 @@ interface WorkbenchState {
 
   // Modals
   isNewTaskOpen: boolean;
-  setIsNewTaskOpen: (open: boolean) => void;
+  newTaskDocumentIds: string[];
+  setIsNewTaskOpen: (open: boolean, documentIds?: string[]) => void;
   isFollowUpOpen: boolean;
   setIsFollowUpOpen: (open: boolean) => void;
 
@@ -136,6 +139,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
     window.location.hash = `#/${section}`;
     set({ section });
   },
+  libraryEntry: "documents",
+  setLibraryEntry: (libraryEntry) => set({ libraryEntry }),
 
   theme: initialTheme,
   toggleTheme: () =>
@@ -223,7 +228,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   },
 
   isNewTaskOpen: false,
-  setIsNewTaskOpen: (open) => set({ isNewTaskOpen: open }),
+  newTaskDocumentIds: [],
+  setIsNewTaskOpen: (open, documentIds = []) => set({ isNewTaskOpen: open, newTaskDocumentIds: documentIds }),
   isFollowUpOpen: false,
   setIsFollowUpOpen: (open) => set({ isFollowUpOpen: open }),
 

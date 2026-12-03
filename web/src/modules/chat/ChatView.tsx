@@ -440,7 +440,7 @@ export const ChatView: React.FC = () => {
 
   useEffect(() => {
     api.getDocuments("active").then((res) => {
-      setAvailableDocs(res.items || []);
+      setAvailableDocs((res.items || []).filter((doc) => doc.searchable && doc.document_id));
     }).catch(() => {});
   }, []);
 

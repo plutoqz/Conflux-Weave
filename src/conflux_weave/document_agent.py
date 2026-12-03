@@ -380,33 +380,35 @@ class DocumentAgent:
                     if focus_matches:
                         other_segs = [s for s in imported.segments if s not in focus_matches]
                         sample_segments = (focus_matches + other_segs)[:12]
-                covered_segment_ids.update(s.segment_id for s in sample_segments)
-
+                supplied_segments = {}
                 sample_texts = []
-                for s in sample_segments:
-                    h = s.locator.get("heading", "")
-                    sample_texts.append(f"### 章节: {h}\n{s.text[:1000]}")
+                remaining = 8000
+                for i, s in enumerate(sample_segments, start=1):
+                    heading = f"[{i}] {s.locator.get('heading', '')}\n"
+                    text = s.text[:min(1000, max(0, remaining - len(heading) - 2))]
+                    if not text:
+                        break
+                    sample_texts.append(heading + text)
+                    supplied_segments[i] = s.segment_id
+                    remaining -= len(heading) + len(text) + 2
+                covered_segment_ids.update(supplied_segments.values())
                 context_text = "\n\n".join(sample_texts)
                 sys_prompt = (
-                    "你是一名资深学术研究员与文献分析专家。你的任务是对输入的文献内容进行深度权威研读，"
-                    "输出全中文（规范简体中文）的学术研读笔记。必须遵循学术严谨性，术语采用中英双语对照。\n"
-                    "【深度研读要求】（必须严格遵守，杜绝空泛概括）：\n"
-                    "1. 严禁只给出笼统浅层的单段概述！对于论文原文的【核心技术方法】（计算原语、网络架构、算法推演、公式机制、模块交互）和【主要创新点】（对比传统方法的范式突破、瓶颈消除）必须进行详尽、深入、细致的学术解读；\n"
-                    "2. 在技术方法/架构章节中，必须包含一个多维度技术机制对比 Markdown 表格（包含：对比维度、传统方案/基线、本文方案、技术突破）；\n"
-                    "3. 在实验评测章节中，必须详细解读基准测试、核心指标与量化提升结果，并包含一个关键实验结果对比 Markdown 表格；\n"
-                    "4. 每个章节正文直接围绕该章节的核心论点展开，随后展开技术机制或实验深度论述，严禁添加如“【本节研读与核心论点】”等模板化占位标签；\n"
+                    "仅根据给出的编号原文摘录写中文研读笔记。只讨论摘录中实际出现的方法、公式和结果；"
+                    "只有在摘录提供基线、指标、实验数字或因果证据时才写这些内容。"
+                    "摘录不足时明确说明，不扩充为论文全文结论。\n"
                     "【数学公式与 JSON 转义规范】：包含数学公式时使用标准 LaTeX语法（行内 $...$，行间 $$...$$）。特别注意：在 JSON 字符串中，反斜杠必须使用双反斜杠转义（如 \\\\text, \\\\frac, \\\\theta, \\\\rho, \\\\tau），切勿输出单反斜杠导致转义错误；\n"
                     "输出格式必须为合法 JSON 字典，字段包括：\n"
                     "- title: string, 中文研读标题（若原题为英文，请给出严谨的中文译名）\n"
                     "- executive_summary: string, 核心结论与执行摘要（阐述核心问题、创新方案与核心贡献，200-400字）\n"
                     "- key_concepts: array of objects, 每个元素包含 term (术语) 和 definition (中文学术定义)\n"
-                    "- sections: array of objects, 每个元素包含 title (中文规范章节标题) 和 content (详细的中文研读剖析正文，满足上述深度要求)\n"
+                    "- sections: array of objects, 每节包含 title、content、source_indices（支撑该节的原文编号整数数组）\n"
                 )
                 user_prompt = (
                     f"文档标识: {imported.document_id}\n"
                     f"原始标题: {resolved_title}\n"
-                    f"研读焦点: {focus or '全局核心架构、技术推导与实验分析'}\n\n"
-                    f"文献摘录如下:\n{context_text[:8000]}"
+                    f"研读焦点: {focus or '主要问题与原文证据'}\n\n"
+                    f"文献摘录如下:\n{context_text}"
                 )
                 chat_res = self.chat_adapter.complete(
                     system_prompt=sys_prompt,
@@ -421,7 +423,19 @@ class DocumentAgent:
                     output_tokens = getattr(chat_res, "output_tokens", 0) or 0
                     total_tokens = getattr(chat_res, "total_tokens", 0) or (input_tokens + output_tokens)
                     parsed = safe_parse_json(chat_res.content)
-                    if isinstance(parsed, dict) and parsed.get("sections") and isinstance(parsed.get("sections"), list):
+                    if (
+                        isinstance(parsed, dict)
+                        and isinstance(parsed.get("sections"), list)
+                        and parsed["sections"]
+                        and all(
+                            isinstance(section, dict)
+                            and str(section.get("content") or "").strip()
+                            and isinstance(section.get("source_indices"), list)
+                            and section["source_indices"]
+                            and all(type(i) is int and i in supplied_segments for i in section["source_indices"])
+                            for section in parsed["sections"]
+                        )
+                    ):
                         llm_note_data = parsed
             except Exception:
                 llm_note_data = None
@@ -453,34 +467,21 @@ class DocumentAgent:
                     a["asset_id"] for a in visual_assets
                     if stitle in str(a.get("caption", ""))
                 ]
-                matched_segs = [
-                    s.segment_id for s in imported.segments
-                    if s.segment_id in covered_segment_ids and (
-                        stitle in str(s.locator.get("heading", ""))
-                        or str(s.locator.get("heading", "")) in stitle
-                        or _translate_heading(str(s.locator.get("heading", ""))) in stitle
-                        or stitle in _translate_heading(str(s.locator.get("heading", "")))
-                    )
-                ]
-                if not matched_segs:
-                    matched_segs = [
-                        s.segment_id for s in imported.segments
-                        if s.segment_id in covered_segment_ids and s.text[:40] in scontent
-                    ]
+                matched_segs = tuple(dict.fromkeys(supplied_segments[i] for i in sec_dict["source_indices"]))
                 sections.append(
                     NoteSection(
                         section_id=f"{imported.document_id}:sec-{idx:03d}",
                         title=stitle,
                         level=2,
                         content=scontent,
-                        source_segments=tuple(matched_segs),
-                        citations=(f"{imported.document_id}#{stitle}",),
+                        source_segments=matched_segs,
+                        citations=matched_segs,
                         asset_refs=tuple(matched_assets),
                     )
                 )
 
-        # Fallback / Deterministic Academic Chinese Synthesis
         if not sections:
+            covered_segment_ids.clear()
             covered_segment_ids.update(s.segment_id for s in imported.segments)
             heading_groups: dict[str, list[str]] = {}
             for seg in imported.segments:
@@ -496,63 +497,20 @@ class DocumentAgent:
                     if str(a.get("locator", {}).get("page", "")) in str(h) or h in str(a.get("caption", "")) or cn_h in str(a.get("caption", ""))
                 ]
 
-                # Check if raw text is English or Chinese
-                is_text_zh = bool(re.search(r"[\u4e00-\u9fff]", combined_text[:300]))
-                if not is_text_zh:
-                    sec_content = _synthesize_v1_section_content(
-                        cn_h=cn_h,
-                        h=h,
-                        combined_text=combined_text,
-                        resolved_title=resolved_title,
-                    )
-                else:
-                    sec_content = (
-                        f"本章节围绕《{cn_h}》展开深入论述。系统剖析了其在整体架构中的功能定位、实现细节与技术演进优势。\n\n"
-                        f"**【核心内容与论据摘录】**\n\n"
-                        f"{combined_text[:3000]}"
-                    )
-
                 h_segs = tuple(s.segment_id for s in imported.segments if str(s.locator.get("heading", "") or "核心内容").strip() == h)
                 sections.append(
                     NoteSection(
                         section_id=sec_id,
                         title=cn_h,
                         level=2,
-                        content=sec_content,
+                        content=combined_text,
                         source_segments=h_segs,
-                        citations=(f"{imported.document_id}#{cn_h}",),
+                        citations=h_segs,
                         asset_refs=tuple(matched_assets),
                     )
                 )
 
-            # Extract concepts
-            all_text = " ".join(s.content for s in sections[:6])
-            all_text_lower = all_text.lower()
-            for key, (term, desc) in COMMON_CONCEPT_DEFINITIONS.items():
-                if key in all_text_lower and not any(c["term"] == term for c in key_concepts):
-                    key_concepts.append({"term": term, "definition": desc})
-
-            concept_matches = re.findall(r"[\*\"'“]([^\*\"'”]{2,20})[\*\"'”]\s*[:：是指为]\s*([^。\n]{6,60})", all_text)
-            for term, desc in concept_matches[:6]:
-                if not any(c["term"] == term.strip() for c in key_concepts):
-                    key_concepts.append({"term": term.strip(), "definition": desc.strip()})
-
-            if not key_concepts:
-                key_concepts.append({
-                    "term": f"{resolved_title[:20]} 体系",
-                    "definition": f"来自 {imported.source_snapshot.source_type} 的核心研究文献与理论机制范式。",
-                })
-
-            # Summary construction: factual and structured without hallucinated claims
-            if imported.segments:
-                summary = (
-                    f"本文档《{resolved_title}》完成权威学术中文研读与结构化解构，提炼出核心理论机制与关键实施方案，共包含 {len(sections)} 个研读小节。\n\n"
-                    f"- **分析模式**：离线原文结构化解构（未连接外部大语言模型，结论基于原文实证表述）；\n"
-                    f"- **核心覆盖**：全面梳理模型架构、理论机制、实验评测与关键概念定义；\n"
-                    f"- **研读提示**：如需多维度深度学术解读或对比消融分析，可在设置中配置 Provider 后点击“重新分析”。"
-                )
-            else:
-                summary = f"已完成对【{resolved_title}】的核心理论机制与结构化索引提炼。"
+            summary = f"原文摘录：按原文结构保留 {len(sections)} 个小节。"
 
             if focus:
                 summary = f"【关注焦点: {focus}】\n" + summary
@@ -566,15 +524,15 @@ class DocumentAgent:
                 seen_h.add(h)
                 all_headings.append(h)
 
-        if focus:
+        if llm_note_data is None:
+            reading_mode = "source_extracts"
+            mode_label = "原文摘录"
+        elif focus:
             reading_mode = "section_focused"
             mode_label = "针对章节精读"
-        elif total_segs <= 12 or len(covered_segment_ids) >= total_segs:
-            reading_mode = "full_text"
-            mode_label = "覆盖全文的研读"
         else:
             reading_mode = "sampled_overview"
-            mode_label = "摘要与核心章节研读"
+            mode_label = "基于原文摘录的研读"
 
         covered_headings = []
         for s in imported.segments:

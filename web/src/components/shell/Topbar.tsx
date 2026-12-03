@@ -356,7 +356,7 @@ export const Topbar: React.FC = () => {
         {/* Health Dot */}
         <div
           className="flex items-center space-x-2 rounded-full border border-border/80 bg-muted/40 px-3 py-1 text-xs text-foreground/80 font-medium"
-          title={isReady ? "系统就绪" : "系统正在检查或降级"}
+          title={isReady ? "生成和向量服务最近均已连通" : health ? "部分服务未就绪，详情见总览" : "尚无系统状态"}
         >
           <span
             className={`h-2 w-2 rounded-full ${
@@ -364,7 +364,7 @@ export const Topbar: React.FC = () => {
             }`}
           />
           <span className="font-mono text-xs font-semibold">
-            {isReady ? "READY" : "CHECKING"}
+            {isReady ? "已就绪" : health ? "未就绪" : "待检查"}
           </span>
         </div>
 

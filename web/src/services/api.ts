@@ -193,14 +193,14 @@ export const api = {
         working: number;
         failed: number;
         cancelled: number;
-        success_rate: number;
+        success_rate: number | null;
       };
       corpus: {
         total_documents: number;
         arxiv_papers: number;
         local_pdf: number;
         local_md: number;
-        structured_knowledge: number;
+        indexed_documents: number;
         visual_assets: number;
       };
       corpus_scope: string;
@@ -233,6 +233,7 @@ export const api = {
     objective: string;
     mode?: "single" | "managed";
     max_subquestions?: number;
+    document_ids?: string[];
   }) =>
     request<{ task_id: string; run_id: string; state: string }>("/api/v1/tasks/verified-research", {
       method: "POST",
@@ -259,7 +260,7 @@ export const api = {
     }),
   getRunSteps: (runId: string) =>
     request<{ run_id: string; items: StepRecord[]; count: number }>(`/api/v1/runs/${encodeURIComponent(runId)}/steps`),
-  rerunRun: (runId: string) => request(`/api/v1/runs/${encodeURIComponent(runId)}/rerun`, { method: "POST" }),
+  rerunRun: (runId: string) => request<{ run_id: string }>(`/api/v1/runs/${encodeURIComponent(runId)}/rerun`, { method: "POST" }),
   followUpRun: (runId: string, query: string) =>
     request(`/api/v1/runs/${encodeURIComponent(runId)}/follow-up`, {
       method: "POST",
@@ -467,20 +468,14 @@ export const api = {
       `/api/v1/library/documents/${encodeURIComponent(documentId)}/lifecycle`,
       { method: "POST", body: JSON.stringify({ action }) }
     ),
-  uploadLibraryDocument: async (file: File) => {
-    const res = await fetch(`/api/v1/library/documents?filename=${encodeURIComponent(file.name)}`, {
+  uploadLibraryDocument: (file: File) =>
+    request<{ status: string; document_id: string }>(`/api/v1/library/documents?filename=${encodeURIComponent(file.name)}`, {
       method: "POST",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
       },
       body: file,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ message: res.statusText }));
-      throw new Error(err.message || `上传失败 (${res.status})`);
-    }
-    return res.json();
-  },
+    }),
   reindexLibraryDocument: (documentId: string) =>
     request<{ status: string; document_id?: string; added_count?: number }>(
       `/api/v1/library/documents/${encodeURIComponent(documentId)}/index`,
@@ -558,7 +553,7 @@ export const api = {
     }),
   // A2 研读联动：文档分段（含页码定位），供阅读窗格与选择引用锚点使用
   getDocumentSegments: (docId: string) =>
-    request<{ document_id: string; segments: Array<{ segment_id: string; ordinal: number; text: string; locator: Record<string, any> }> }>(
+    request<{ document_id: string; metadata?: LibraryDocument; segments: Array<{ segment_id: string; ordinal: number; text: string; locator: Record<string, any> }> }>(
       `/api/v1/library/documents/${encodeURIComponent(docId)}`
     ),
   saveNoteToResearch: (noteId: string) =>
@@ -629,6 +624,8 @@ export const api = {
     ),
   getProjectDetail: (projectId: string) => request<any>(`/api/v1/projects/${projectId}`),
   getProjectTree: (projectId: string) => request<any>(`/api/v1/projects/${projectId}/tree`),
+  getProjectSourceGuide: (projectId: string) =>
+    request<import("@/types/workbench").ProjectSourceGuide>(`/api/v1/projects/${encodeURIComponent(projectId)}/source-guide`),
   getProjectFile: (projectId: string, filePath: string) =>
     request<any>(`/api/v1/projects/${projectId}/file?path=${encodeURIComponent(filePath)}`),
   getFsDrives: () => request<{ drives: string[]; quick_roots: string[] }>("/api/v1/projects/fs-drives"),

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -11,72 +11,70 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { api } from "@/services/api";
+import type { LibraryDocument } from "@/types/workbench";
 
 export const TaskDialog: React.FC = () => {
-  const { isNewTaskOpen, setIsNewTaskOpen, setRuns, setActiveRunId, setSection } =
+  const { isNewTaskOpen, newTaskDocumentIds, setIsNewTaskOpen, refreshRuns, setActiveRunId, setSection, health } =
     useWorkbenchStore();
 
-  const [mode, setMode] = useState<"single" | "managed" | "discovery" | "survey" | "fixture">("single");
   const [query, setQuery] = useState("");
-  const [topics, setTopics] = useState("");
-  const [maxResults, setMaxResults] = useState(15);
-  const [maxSubquestions, setMaxSubquestions] = useState(4);
-  const [surveyWordCount, setSurveyWordCount] = useState<number>(6000);
+  const [mode, setMode] = useState<"single" | "managed">("single");
+  const [chapterLimit, setChapterLimit] = useState(4);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<LibraryDocument[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [limitToSelection, setLimitToSelection] = useState(false);
+  const [loadingDocs, setLoadingDocs] = useState(false);
+  const [scopeError, setScopeError] = useState(false);
+  const [docQuery, setDocQuery] = useState("");
+  const chatUnavailable = ["failed", "unconfigured"].includes(health?.model_services?.chat.status ?? "");
+
+  useEffect(() => {
+    if (!isNewTaskOpen) return;
+    let cancelled = false;
+    setSelectedIds(newTaskDocumentIds);
+    setLimitToSelection(newTaskDocumentIds.length > 0);
+    setDocQuery("");
+    setError(null);
+    setScopeError(false);
+    setLoadingDocs(true);
+    void api.getDocuments("active").then((res) => {
+      if (!cancelled) setDocuments(res.items.filter((doc) => doc.searchable && doc.document_id));
+    }).catch(() => {
+      if (!cancelled) {
+        setDocuments([]);
+        setScopeError(true);
+      }
+    }).finally(() => {
+      if (!cancelled) setLoadingDocs(false);
+    });
+    return () => { cancelled = true; };
+  }, [isNewTaskOpen, newTaskDocumentIds]);
+
+  const unavailableSelection = selectedIds.some((id) => !documents.some((doc) => doc.document_id === id));
+  const invalidScope = limitToSelection && (!selectedIds.length || unavailableSelection);
+  const filteredDocs = documents.filter((doc) => `${doc.title} ${doc.relative_path ?? ""}`.toLowerCase().includes(docQuery.trim().toLowerCase()));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim()) return;
+    if (!query.trim() || loadingDocs || invalidScope || chatUnavailable || scopeError || !documents.length) return;
 
     setSubmitting(true);
     setError(null);
     try {
-      let result: any;
-      if (mode === "survey") {
-        result = await api.executeSurvey({
-          objective: query.trim(),
-          max_sources: Math.min(100, Math.max(20, Math.round(surveyWordCount / 100))),
-          allow_network: true,
-        });
-      } else if (mode === "fixture") {
-        result = await api.createFixtureTask({
-          objective: query.trim(),
-        });
-      } else if (mode === "managed") {
-        result = await api.createVerifiedResearchTask({
-          objective: query.trim(),
-          mode: "managed",
-          max_subquestions: maxSubquestions,
-        });
-      } else if (mode === "single") {
-        result = await api.createVerifiedResearchTask({
-          objective: query.trim(),
-          mode: "single",
-        });
-      } else {
-        const topicList = topics
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean);
-        result = await api.createResearchTask({
-          query: query.trim(),
-          topics: topicList.length > 0 ? topicList : undefined,
-          max_results: maxResults,
-        });
-      }
+      const result = await api.createVerifiedResearchTask({
+        objective: query.trim(),
+        mode,
+        ...(mode === "managed" ? { max_subquestions: chapterLimit } : {}),
+        ...(limitToSelection ? { document_ids: selectedIds } : {}),
+      });
 
       setIsNewTaskOpen(false);
       setQuery("");
-      setTopics("");
-
-      // Refresh runs list
-      const updated = await api.getRuns();
-      setRuns(updated.items || []);
-      if (result.run_id) {
-        setActiveRunId(result.run_id);
-        setSection("research");
-      }
+      setActiveRunId(result.run_id);
+      setSection("research");
+      void refreshRuns();
     } catch (err: any) {
       setError(err.message || "创建研究任务失败");
     } finally {
@@ -85,177 +83,78 @@ export const TaskDialog: React.FC = () => {
   };
 
   return (
-    <Dialog open={isNewTaskOpen} onOpenChange={setIsNewTaskOpen}>
-      <DialogContent className="sm:max-w-md">
+    <Dialog open={isNewTaskOpen} onOpenChange={(open) => setIsNewTaskOpen(open)}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>新建研究任务</DialogTitle>
           <DialogDescription>
-            提交新的学术探索、论文检索或深度验证任务，系统将按选定模式编排执行。
+            研究问题
           </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4 py-2">
-          {/* Mode switch */}
-          <div className="grid grid-cols-5 bg-muted/60 p-1 rounded-lg text-xs gap-1">
-            <button
-              type="button"
-              onClick={() => setMode("single")}
-              className={`py-1 px-1 rounded-md font-medium text-center transition ${
-                mode === "single"
-                  ? "bg-background text-foreground shadow-xs font-semibold"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              单 Agent
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("managed")}
-              className={`py-1 px-1 rounded-md font-medium text-center transition ${
-                mode === "managed"
-                  ? "bg-background text-foreground shadow-xs font-semibold"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              主管协同
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("discovery")}
-              className={`py-1 px-1 rounded-md font-medium text-center transition ${
-                mode === "discovery"
-                  ? "bg-background text-foreground shadow-xs font-semibold"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              文献检索
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("survey")}
-              className={`py-1 px-1 rounded-md font-medium text-center transition ${
-                mode === "survey"
-                  ? "bg-background text-foreground shadow-xs font-semibold"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              长程综述
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("fixture")}
-              className={`py-1 px-1 rounded-md font-medium text-center transition ${
-                mode === "fixture"
-                  ? "bg-background text-foreground shadow-xs font-semibold"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              桩基测试
-            </button>
-          </div>
-
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">
-              {mode === "fixture" ? "验证目标" : mode === "discovery" ? "检索主题 / 问题" : mode === "survey" ? "长程综述核心课题" : "研究目标 / 核心问题"}
-            </label>
+            <fieldset className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+              <legend className="sr-only">交付形式</legend>
+              <label className="flex items-center gap-2">
+                <input type="radio" name="research-mode" checked={mode === "single"} onChange={() => setMode("single")} />
+                问题研究
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="radio" name="research-mode" checked={mode === "managed"} onChange={() => setMode("managed")} />
+                分章综述
+              </label>
+            </fieldset>
             <textarea
+              aria-label="研究问题"
               required
               rows={3}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={
-                mode === "discovery"
-                  ? "例如：DeepSeek-R1 架构分析与推理能力测评..."
-                  : mode === "survey"
-                  ? "例如：长序列大模型注意力机制与块稀疏架构演化脉络全景综述..."
-                  : "例如：量子纠错码在拓扑量子计算中的最新容错阈值与实验突破..."
-              }
+              placeholder="例如：不同遥感指标如何估算作物的干旱胁迫？"
               className="w-full text-xs p-2.5 rounded-md border border-input bg-transparent focus:outline-none focus:ring-1 focus:ring-ring"
             />
           </div>
 
-          {mode === "survey" && (
-            <div className="space-y-2 p-3 rounded-lg border border-border/70 bg-muted/20">
-              <div className="flex justify-between items-center">
-                <label className="text-xs font-medium text-foreground">目标篇幅 (字数预估)</label>
-                <span className="text-xs font-mono font-semibold text-emerald-700 dark:text-emerald-300">
-                  {surveyWordCount} 字
-                </span>
-              </div>
-              <input
-                type="range"
-                min={4000}
-                max={12000}
-                step={1000}
-                value={surveyWordCount}
-                onChange={(e) => setSurveyWordCount(Number(e.target.value))}
-                className="w-full h-1.5 bg-muted rounded-lg appearance-none cursor-pointer"
-              />
-              <p className="text-[11px] text-muted-foreground leading-relaxed font-serif-academic">
-                采用双层探针矩阵与演化时序拓扑，调用 OpenAlex / arXiv 真实接口自动进行长程文献检索与章节合成。
-              </p>
+          {mode === "managed" && <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+            <label className="flex items-center gap-2">
+              章节上限
+              <select value={chapterLimit} onChange={(event) => setChapterLimit(Number(event.target.value))} className="rounded-md border border-input bg-background p-2">
+                {[2, 3, 4, 5, 6].map((count) => <option key={count} value={count}>{count} 章</option>)}
+              </select>
+            </label>
+          </div>}
+
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">资料范围</legend>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span>{limitToSelection ? `仅检索已选 ${selectedIds.length} 份资料` : "全部在库可检索资料"}</span>
+              {limitToSelection && <button type="button" className="text-primary underline" onClick={() => { setLimitToSelection(false); setSelectedIds([]); }}>改用全库</button>}
             </div>
-          )}
-
-          {mode === "managed" && (
-            <div className="space-y-2 p-3 rounded-lg border border-border/70 bg-muted/20">
-              <div className="flex justify-between items-center">
-                <label className="text-xs font-medium text-foreground">子问题拆解上限 (Subquestions)</label>
-                <span className="text-xs font-mono font-semibold text-emerald-700 dark:text-emerald-300">{maxSubquestions} 个</span>
-              </div>
-              <input
-                type="range"
-                min={2}
-                max={6}
-                step={1}
-                value={maxSubquestions}
-                onChange={(e) => setMaxSubquestions(Number(e.target.value))}
-                className="w-full h-1.5 bg-muted rounded-lg appearance-none cursor-pointer"
-              />
-              <p className="text-[11px] text-muted-foreground leading-relaxed font-serif-academic">
-                主管智能体将基于目标覆盖范围，自动规划 2~{maxSubquestions} 个递进子问题并并行指派专员调研。
-              </p>
-            </div>
-          )}
-
-          {mode === "single" && (
-            <p className="text-[11px] text-muted-foreground leading-relaxed font-serif-academic p-2 rounded bg-muted/20 border border-border/60">
-              由单一深度 Agent 闭环执行多源文献检索、关键陈述提取与事实可信度交叉核验。
-            </p>
-          )}
-
-          {mode === "discovery" && (
-            <>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">关键词 / 领域焦点 (可选，英文逗号分隔)</label>
-                <Input
-                  value={topics}
-                  onChange={(e) => setTopics(e.target.value)}
-                  placeholder="Surface codes, fault tolerance, Majorana"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">最大候选论文数量 ({maxResults})</label>
-                <input
-                  type="range"
-                  min={5}
-                  max={50}
-                  step={5}
-                  value={maxResults}
-                  onChange={(e) => setMaxResults(Number(e.target.value))}
-                  className="w-full h-1.5 bg-muted rounded-lg appearance-none cursor-pointer"
-                />
-              </div>
-            </>
-          )}
-
-          {mode === "fixture" && (
-            <p className="text-[11px] text-muted-foreground leading-relaxed font-serif-academic p-2 rounded bg-muted/20 border border-border/60">
-              使用本地确定性离线桩基与模拟运行环境，验证流水线调度完整性与证据链一致性。
-            </p>
-          )}
-
+            {loadingDocs ? <p role="status" className="text-xs">正在加载资料…</p>
+              : scopeError ? <p role="alert" className="text-xs">无法加载资料范围。请关闭后重试。</p>
+              : documents.length === 0 ? <p className="text-xs">没有可检索的原文。请先导入全文。</p>
+              : <>
+                <Input aria-label="搜索可用资料" value={docQuery} onChange={(e) => setDocQuery(e.target.value)} placeholder="搜索标题或文件名" className="h-8 text-xs" />
+                <div className="max-h-36 overflow-y-auto rounded-md border border-border">
+                  {filteredDocs.length === 0 && <p className="p-2 text-xs text-muted-foreground">未找到匹配资料。</p>}
+                  {filteredDocs.map((doc) => (
+                    <label key={doc.document_id} className="flex items-start gap-2 border-b border-border/60 px-2 py-1.5 text-xs last:border-b-0">
+                      <input type="checkbox" className="mt-0.5" checked={selectedIds.includes(doc.document_id)}
+                        onChange={(e) => {
+                          setLimitToSelection(true);
+                          const checked = e.target.checked;
+                          setSelectedIds((ids) => checked ? [...ids, doc.document_id] : ids.filter((id) => id !== doc.document_id));
+                        }} />
+                      <span className="min-w-0 break-words">{doc.title}</span>
+                    </label>
+                  ))}
+                </div>
+              </>}
+            {!loadingDocs && unavailableSelection && <p role="alert" className="text-xs text-rose-700 dark:text-rose-300">部分选中资料已不在可检索范围。请重新选择。</p>}
+            {!loadingDocs && limitToSelection && selectedIds.length === 0 && <p role="status" className="text-xs text-muted-foreground">请选择至少一份资料，或改用全库。</p>}
+          </fieldset>
+          {chatUnavailable && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">生成服务不可用。<button type="button" className="underline" onClick={() => { setIsNewTaskOpen(false); setSection("settings"); }}>前往设置测试连接</button></p>}
           {error && <div className="text-xs text-rose-500 bg-rose-500/10 p-2 rounded-md">{error}</div>}
 
           <DialogFooter>
@@ -267,7 +166,7 @@ export const TaskDialog: React.FC = () => {
             >
               取消
             </Button>
-            <Button type="submit" size="sm" disabled={submitting}>
+            <Button type="submit" size="sm" disabled={submitting || loadingDocs || invalidScope || scopeError || !documents.length || chatUnavailable}>
               {submitting ? "提交中..." : "启动研究"}
             </Button>
           </DialogFooter>

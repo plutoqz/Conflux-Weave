@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils";
 import type { MCPServer } from "@/types/workbench";
 
 export const SettingsView: React.FC = () => {
-  const { fontSize, setFontSize } = useWorkbenchStore();
+  const { fontSize, setFontSize, setHealth } = useWorkbenchStore();
   const [provider, setProvider] = useState("openai");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -209,6 +209,7 @@ export const SettingsView: React.FC = () => {
         );
       }
       setTestMsg(parts.join("；"));
+      void api.getHealthReady().then(setHealth).catch(() => {});
     } catch (e: any) {
       setTestOk(false);
       setTestMsg(`测试失败: ${e.message}`);

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import re
@@ -282,16 +281,9 @@ class SearchGraphCrawler:
         return "", ""
 
     async def _default_search_engine(self, query: str, limit: int = 5) -> list[dict[str, str]]:
-        """Real academic discovery engine (OpenAlex / arXiv) with transparent offline fallback."""
+        """Discover academic sources through OpenAlex or arXiv."""
         if not self.allow_network:
-            q_hash = hashlib.md5(query.encode("utf-8")).hexdigest()[:6]
-            return [
-                {
-                    "url": f"offline://corpus/local-evidence-{q_hash}",
-                    "title": f"本地确定性证据: {query}",
-                    "snippet": f"离线运行环境下针对「{query}」的本地确定性研究证据与结构化知识切片。",
-                }
-            ]
+            return []
 
         # 1. Try real OpenAlex works API
         try:
@@ -309,15 +301,7 @@ class SearchGraphCrawler:
         except Exception as exc:
             logger.debug("arXiv query failed: %s", exc)
 
-        # 3. Transparent offline local fallback without fake arXiv URLs
-        q_hash = hashlib.md5(query.encode("utf-8")).hexdigest()[:6]
-        return [
-            {
-                "url": f"offline://corpus/local-evidence-{q_hash}",
-                "title": f"本地确定性证据: {query}",
-                "snippet": f"离线运行环境下针对「{query}」的本地确定性研究证据与结构化知识切片。",
-            }
-        ]
+        return []
 
     async def explore_probes(
         self,

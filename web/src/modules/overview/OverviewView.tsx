@@ -15,6 +15,9 @@ import {
   Archive,
   Trash2,
   RotateCcw,
+  Search,
+  Upload,
+  MessageSquare,
 } from "lucide-react";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
@@ -24,43 +27,27 @@ import { api } from "@/services/api";
 import { formatTimeAgo, cn } from "@/lib/utils";
 
 export const OverviewView: React.FC = () => {
-  const { health, setHealth, setSection, setIsNewTaskOpen, runs, setRuns, setActiveRunId } = useWorkbenchStore();
-  const [docCount, setDocCount] = useState(0);
+  const { health, setSection, setLibraryEntry, setIsNewTaskOpen, runs, setRuns, setActiveRunId } = useWorkbenchStore();
+  const [statsError, setStatsError] = useState(false);
+  const [runsError, setRunsError] = useState(false);
   const [runFilter, setRunFilter] = useState<"active" | "archived" | "deleted">("active");
-  const [overviewStats, setOverviewStats] = useState<{
-    runs: {
-      total: number;
-      complete: number;
-      partial: number;
-      working: number;
-      failed: number;
-      cancelled: number;
-      success_rate: number;
-    };
-    corpus: {
-      total_documents: number;
-      arxiv_papers: number;
-      local_pdf: number;
-      local_md: number;
-      structured_knowledge: number;
-      visual_assets: number;
-    };
-    corpus_scope: string;
-    provider_ok: boolean;
-  } | null>(null);
+  const [overviewStats, setOverviewStats] = useState<Awaited<ReturnType<typeof api.getOverviewStats>> | null>(null);
 
   const refreshRuns = async (filter = runFilter) => {
     try {
       const res = await api.getRuns(50, filter);
       setRuns(res.items || []);
+      setRunsError(false);
     } catch {
-      // keep current list
+      setRunsError(true);
     }
     try {
       const stats = await api.getOverviewStats();
       setOverviewStats(stats);
+      setStatsError(false);
     } catch {
-      // ignore
+      setOverviewStats(null);
+      setStatsError(true);
     }
   };
   const handleRunLifecycle = async (runId: string, action: "archive" | "delete" | "restore") => {
@@ -74,9 +61,6 @@ export const OverviewView: React.FC = () => {
 
   useEffect(() => {
     refreshRuns();
-    api.getHealthReady().then(setHealth).catch(() => {});
-    api.getDocuments().then((res) => setDocCount(res.items?.length || 0)).catch(() => {});
-    api.getOverviewStats().then(setOverviewStats).catch(() => {});
 
     const timer = setInterval(() => {
       refreshRuns();
@@ -91,11 +75,10 @@ export const OverviewView: React.FC = () => {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [setHealth, runFilter]);
+  }, [runFilter]);
 
   const checkList = Array.isArray(health?.checks) ? health.checks : [];
-  const providerCheck = checkList.find((c) => c.name === "provider");
-  const isProviderOk = overviewStats ? overviewStats.provider_ok : (providerCheck?.status === "ready");
+  const connectionLabels = { unconfigured: "未配置", untested: "未测试", reachable: "最近已连通", failed: "最近失败" };
 
   // Real aggregated stats directly from backend SQLite & Corpus
   const totalRuns = overviewStats ? overviewStats.runs.total : runs.length;
@@ -112,11 +95,7 @@ export const OverviewView: React.FC = () => {
     ? overviewStats.runs.failed
     : runs.filter((r: any) => (r.state || r.status) === "failed").length;
 
-  const successRate = overviewStats
-    ? overviewStats.runs.success_rate
-    : totalRuns > 0
-    ? Math.round(((completedRuns + partialRuns) / totalRuns) * 100)
-    : 100;
+  const successRate = overviewStats?.runs.success_rate;
 
   const taskSegments = [
     { label: "完整完成", value: completedRuns, color: "#1b4931" },
@@ -125,8 +104,9 @@ export const OverviewView: React.FC = () => {
     { label: "失败/异常", value: failedRuns, color: "#e11d48" },
   ];
 
-  const totalDocs = overviewStats ? overviewStats.corpus.total_documents : docCount;
-  const arxivCount = overviewStats ? overviewStats.corpus.arxiv_papers : docCount;
+  const totalDocs = overviewStats?.corpus.total_documents ?? 0;
+  const indexedDocs = overviewStats?.corpus.indexed_documents ?? 0;
+  const arxivCount = overviewStats?.corpus.arxiv_papers ?? 0;
   const localPdfCount = overviewStats ? overviewStats.corpus.local_pdf : 0;
   const localMdCount = overviewStats ? overviewStats.corpus.local_md : 0;
   const visualAssetsCount = overviewStats ? overviewStats.corpus.visual_assets : 0;
@@ -137,62 +117,34 @@ export const OverviewView: React.FC = () => {
     { label: "本地 Markdown", value: localMdCount, color: "#059669" },
     { label: "视觉图表资产", value: visualAssetsCount, color: "#d97706" },
   ].filter((s) => s.value > 0);
-  if (corpusSegments.length === 0) {
-    corpusSegments.push({ label: "文档资料", value: totalDocs || 1, color: "#1b4931" });
-  }
+  const openLibrary = (entry: "papers" | "import") => {
+    setLibraryEntry(entry);
+    setSection("library");
+  };
 
   return (
     <div className="max-w-6xl mx-auto p-6 sm:p-8 space-y-8 animate-in fade-in-50">
-      {/* Hero Banner */}
-      <div className="rounded-2xl border border-border/80 bg-card p-8 shadow-xs top-bevel relative overflow-hidden">
-        <div className="max-w-3xl space-y-3 relative z-10">
-          <div className="inline-flex items-center space-x-2 rounded-full border border-emerald-800/30 bg-emerald-900/10 px-3 py-1 text-xs text-emerald-800 dark:text-emerald-300 font-serif-academic font-medium">
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>AI-Native 学术认知与代码治理工作台</span>
-          </div>
-          <h1 className="text-3xl font-serif-academic font-bold tracking-tight text-foreground leading-tight">
-            从一个问题开始：多智能体协作与本地证据核验
-          </h1>
-          <p className="text-sm font-serif-academic text-muted-foreground leading-relaxed">
-            面向研究者与开发者的精密认知工具箱。提供多源论文检索、深度研究协同、持久化证据链溯源、以及项目代码架构治理。
-          </p>
-          <div className="pt-3 flex flex-wrap items-center gap-3">
-            <Button
-              onClick={() => setIsNewTaskOpen(true)}
-              size="sm"
-              className="gap-1.5 bg-emerald-800 hover:bg-emerald-900 text-white font-serif-academic shadow-xs"
-            >
-              <span>新建研究任务</span>
-              <ArrowRight className="h-4 w-4" />
-            </Button>
-            <Button
-              onClick={() => setSection("chat")}
-              variant="outline"
-              size="sm"
-              className="font-serif-academic border-border/80"
-            >
-              去对话提问
-            </Button>
-            <Button
-              onClick={() => setSection("library")}
-              variant="ghost"
-              size="sm"
-              className="font-serif-academic text-muted-foreground hover:text-foreground"
-            >
-              浏览文献资料库
-            </Button>
-          </div>
+      <div className="space-y-4 border-b border-border pb-5">
+        <h1 className="text-2xl font-semibold">研究工作台</h1>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => setSection("chat")}><MessageSquare />提问</Button>
+          <Button size="sm" variant="outline" onClick={() => openLibrary("papers")}><Search />找论文</Button>
+          <Button size="sm" variant="outline" onClick={() => openLibrary("import")}><Upload />导入资料</Button>
+          <Button size="sm" variant="outline" onClick={() => setSection("projects")}><FolderGit2 />打开项目</Button>
+          <Button size="sm" variant="ghost" onClick={() => setIsNewTaskOpen(true)}>新建研究</Button>
         </div>
       </div>
 
+      {statsError && <p role="status" className="text-sm text-muted-foreground">无法加载工作台数据，请检查服务连接。</p>}
       {/* 4 Core KPI Cards */}
+      {overviewStats && <>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <Card className="hover:border-border transition shadow-xs">
           <CardHeader className="p-4 pb-1">
             <div className="flex items-center justify-between">
               <span className="text-xs sm:text-sm font-serif-academic font-medium text-foreground/85">累计研究任务</span>
               <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-emerald-900/10 text-emerald-800 dark:text-emerald-300 font-semibold">
-                {successRate}% 成功率
+                {successRate == null ? "暂无已结束任务" : `${successRate}% 完整交付`}
               </span>
             </div>
           </CardHeader>
@@ -207,7 +159,7 @@ export const OverviewView: React.FC = () => {
             <div className="flex items-center justify-between">
               <span className="text-xs sm:text-sm font-serif-academic font-medium text-foreground/85">知识库收录资产</span>
               <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-sky-900/10 text-sky-800 dark:text-sky-300 font-semibold">
-                问答就绪
+                {totalDocs === 0 ? "资料库为空" : indexedDocs ? `${indexedDocs} 份已索引` : "暂无已索引资料"}
               </span>
             </div>
           </CardHeader>
@@ -236,21 +188,26 @@ export const OverviewView: React.FC = () => {
           <CardHeader className="p-4 pb-1">
             <div className="flex items-center justify-between">
               <span className="text-xs sm:text-sm font-serif-academic font-medium text-foreground/85">推理引擎状态</span>
-              <span className="text-xs font-mono px-2 py-0.5 rounded-full bg-emerald-900/10 text-emerald-800 dark:text-emerald-300 font-semibold">
-                {isProviderOk ? "健康就绪" : "Mock/离线"}
-              </span>
             </div>
           </CardHeader>
           <CardContent className="p-4 pt-1">
-            <div className="text-base sm:text-lg font-bold font-mono text-foreground truncate">
-              {isProviderOk ? "Active Provider" : "Mock Passive"}
+            <div className="space-y-1 text-sm text-foreground">
+              {(["chat", "embedding"] as const).map((service) => {
+                const check = health?.model_services?.[service];
+                return <div key={service} title={check?.checked_at ? new Date(check.checked_at).toLocaleString() : undefined}>
+                  {service === "chat" ? "生成" : "向量"}：{check ? connectionLabels[check.status] : "待检查"}
+                </div>;
+              })}
+              {health?.model_services?.embedding.status === "failed" && <p className="text-xs text-muted-foreground">仍可按关键词搜索原文。</p>}
             </div>
-            <p className="text-xs sm:text-sm font-serif-academic text-foreground/75 font-normal mt-1">LLM 推理管道正常</p>
+            <Button size="sm" variant="link" onClick={() => setSection("settings")}>设置与连通测试</Button>
           </CardContent>
         </Card>
       </div>
+      </>}
 
       {/* 2 Data Charts Grid */}
+      {overviewStats && (totalRuns > 0 || totalDocs > 0) &&
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card className="shadow-xs">
           <CardHeader className="p-5 pb-2">
@@ -270,11 +227,11 @@ export const OverviewView: React.FC = () => {
             </div>
           </CardHeader>
           <CardContent className="p-5 pt-0">
-            <DonutChart
+            {totalRuns > 0 ? <DonutChart
               segments={taskSegments}
               centerTitle="总研究数"
               centerValue={String(totalRuns)}
-            />
+            /> : <p className="text-sm text-muted-foreground">暂无研究任务</p>}
           </CardContent>
         </Card>
 
@@ -296,14 +253,15 @@ export const OverviewView: React.FC = () => {
             </div>
           </CardHeader>
           <CardContent className="p-5 pt-0">
-            <DonutChart
+            {corpusSegments.length ? <DonutChart
               segments={corpusSegments}
               centerTitle="知识库条目"
               centerValue={String(totalDocs)}
-            />
+            /> : <p className="text-sm text-muted-foreground">{totalDocs ? "暂无可归类资料" : "暂无资料"}</p>}
           </CardContent>
         </Card>
       </div>
+      }
 
       {/* Recent Runs & Systems Checks Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -349,7 +307,7 @@ export const OverviewView: React.FC = () => {
                 </button>
               ))}
             </div>
-            {runs.length === 0 ? (
+            {runsError ? <p role="status" className="text-sm text-muted-foreground">无法加载研究记录。</p> : runs.length === 0 ? (
               <div className="text-center py-8 text-xs sm:text-sm font-serif-academic text-foreground/75">
                 {runFilter === "active" ? "还没有研究记录，点击“新建研究任务”开启第一次学术探索。" : runFilter === "archived" ? "暂无已归档研究。" : "回收站为空。"}
               </div>
@@ -375,10 +333,10 @@ export const OverviewView: React.FC = () => {
                     <span
                       className={cn(
                         "px-2.5 py-0.5 rounded text-xs font-mono uppercase font-medium",
-                        r.status === "complete" ? "bg-emerald-900/10 text-emerald-800 dark:text-emerald-300" : "bg-muted text-foreground/80"
+                        r.delivery_disposition === "complete" && r.workflow_version !== "long-horizon-survey-v2" ? "bg-emerald-900/10 text-emerald-800 dark:text-emerald-300" : "bg-muted text-foreground/80"
                       )}
                     >
-                      {r.status}
+                      {r.workflow_version === "long-horizon-survey-v2" ? "历史 · 未核验" : r.delivery_disposition === "no_answer" ? "证据不足" : r.state || r.status}
                     </span>
                     <span className="hidden group-hover/run:flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                       {runFilter === "active" ? (
@@ -428,12 +386,12 @@ export const OverviewView: React.FC = () => {
                 className="p-3.5 rounded-lg border border-border/70 bg-muted/20 flex items-center justify-between text-xs sm:text-sm"
               >
                 <div className="flex items-center space-x-2.5">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                  {c.status === "ready"
+                    ? <CheckCircle2 className="h-4 w-4 text-emerald-800 dark:text-emerald-400 shrink-0" />
+                    : <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />}
                   <div>
                     <span className="font-semibold font-mono text-foreground">{c.name}</span>
-                    <p className="text-foreground/75 text-xs sm:text-sm font-serif-academic mt-0.5">
-                      {c.message || "正常运行"}
-                    </p>
+                    {c.message && <p className="text-foreground/75 text-xs sm:text-sm mt-0.5">{c.message}</p>}
                   </div>
                 </div>
                 <span className="font-mono text-xs text-emerald-800 dark:text-emerald-300 uppercase font-semibold">

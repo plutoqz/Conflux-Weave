@@ -284,9 +284,11 @@ class TaskRunRepositoryMixin:
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
-                    SELECT r.*, t.kind AS task_kind, t.input_json AS task_input_json
+                    SELECT r.*, t.kind AS task_kind, t.input_json AS task_input_json,
+                           d.disposition AS delivery_disposition
                     FROM runs r
                     JOIN tasks t ON t.task_id = r.task_id
+                    LEFT JOIN deliveries d ON d.run_id = r.run_id
                     {where}
                     ORDER BY r.created_at DESC, r.run_id DESC
                     LIMIT ?
@@ -299,6 +301,7 @@ class TaskRunRepositoryMixin:
                 run=_run_from_row(row),
                 task_kind=str(row["task_kind"]),
                 task_input=json.loads(row["task_input_json"]),
+                delivery_disposition=row["delivery_disposition"],
             )
             for row in visible
         )

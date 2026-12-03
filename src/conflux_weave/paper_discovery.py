@@ -55,6 +55,7 @@ from conflux_weave.runtime.artifacts import LocalArtifactStore
 
 
 ARXIV_API = "https://export.arxiv.org/api/query"
+ARXIV_MAX_RESULTS = 25
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
 WORKFLOW_VERSION = "fixed-arxiv-paper-discovery-live-v2"
@@ -376,8 +377,8 @@ class ArxivSearchAdapter:
         normalized = search_query.strip()
         if not normalized:
             raise ValueError("search_query must not be empty")
-        if not 1 <= max_results <= 25:
-            raise ValueError("max_results must be between 1 and 25")
+        if not 1 <= max_results <= ARXIV_MAX_RESULTS:
+            raise ValueError(f"max_results must be between 1 and {ARXIV_MAX_RESULTS}")
         url = ARXIV_API + "?" + urlencode(
             {
                 "search_query": normalized,

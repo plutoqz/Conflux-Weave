@@ -13,20 +13,30 @@ from conflux_weave.retrieval import RetrievalHit, RetrievalQueryResult, Retrieva
 from conflux_weave.runtime.artifacts import LocalArtifactStore
 
 
-def load_chunks(import_manifest: Path, store: LocalArtifactStore, registry_path: Path | None = None) -> tuple[RetrievalDocument, ...]:
-    manifest = json.loads(import_manifest.read_text(encoding="utf-8"))
-    documents: list[RetrievalDocument] = []
-    rows = list(manifest["files"])
-    if registry_path and registry_path.is_file():
+def load_library_rows(import_manifest: Path | None, registry_path: Path | None) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    for path, is_manifest in ((import_manifest, True), (registry_path, False)):
+        if path is None:
+            continue
         try:
-            rows.extend(json.loads(registry_path.read_text(encoding="utf-8")))
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        for row in payload["files"] if is_manifest else payload:
+            identity = row.get("document_id") or row.get("source_snapshot_id") or row.get("relative_path")
+            if identity:
+                rows.setdefault(identity, {}).update(row)
+    return rows
+
+
+def load_chunks(import_manifest: Path, store: LocalArtifactStore, registry_path: Path | None = None) -> tuple[RetrievalDocument, ...]:
+    documents: list[RetrievalDocument] = []
     seen: set[str] = set()
-    for row in rows:
-        if row["status"] != "imported":
-            if row.get("status") != "knowledge_ready":
-                continue
+    for row in load_library_rows(import_manifest, registry_path).values():
+        if row.get("removed_from_knowledge_base") or row.get("status") not in {
+            "imported", "knowledge_ready", "parsed", "indexing", "index_failed",
+        }:
+            continue
         artifact_id = str(row.get("segments_artifact_id", ""))
         source_snapshot_id = str(row.get("source_snapshot_id") or row.get("document_id") or "")
         if not artifact_id or not source_snapshot_id:
@@ -82,6 +92,22 @@ class LanceDBDenseIndex:
     def _table_names(self) -> list[str]:
         listing = self.db.list_tables()
         return list(getattr(listing, "tables", listing))
+
+    def refresh(self) -> None:
+        if self.table is not None:
+            self.table.checkout_latest()
+        elif self.table_name in self._table_names():
+            self.table = self.db.open_table(self.table_name)
+
+    def existing_chunk_ids(self, chunk_ids: tuple[str, ...] | None = None) -> set[str]:
+        if self.table is None or chunk_ids == ():
+            return set()
+        query = self.table.search()
+        if chunk_ids is not None:
+            quoted = ", ".join(json.dumps(chunk_id) for chunk_id in chunk_ids)
+            query = query.where(f"chunk_id IN ({quoted})")
+        rows = query.select(["chunk_id"]).to_arrow()
+        return set(rows["chunk_id"].to_pylist())
 
     def publish(self, documents: tuple[RetrievalDocument, ...], vectors: tuple[tuple[float, ...], ...]) -> dict[str, Any]:
         if len(documents) != len(vectors) or not documents:

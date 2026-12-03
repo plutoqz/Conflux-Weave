@@ -4,8 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from typing import Any
 
 from conflux_weave.core import BudgetLedger, DeliveryDisposition
 from conflux_weave.evidence import (
@@ -47,26 +48,6 @@ MANAGER_PLAN_SYSTEM_PROMPT = (
     "Do not answer the question, state factual conclusions, or introduce dates, "
     "source requirements, minimum counts, or other constraints absent from the objective."
 )
-MANAGER_SYNTHESIS_SYSTEM_PROMPT = (
-    "你是一位严谨的资深学术研究员与论文主笔人。请针对给定的调研主题和专题子问题，结合该子问题下所有经过严格交叉核验的实证论据（Verified Claims），撰写一份结构严谨、论述透彻、逻辑自洽的高质量学术综述与深度分析章节。\n\n"
-    "写作要求：\n"
-    "1. 【语言与基调】：使用严谨、专业、流畅的学术中文撰写，条理清晰，具备高水平学术综述的行文深度与理论洞察。\n"
-    "2. 【内容架构】：\n"
-    "   - 本节核心概述（立论背景与核心问题界定）\n"
-    "   - 机制原理与核心技术方案剖析（从算法、架构、数据流与实现机制角度系统阐述）\n"
-    "   - 跨文献实证对比与综合研判（分析不同技术方案的权衡、优势与局限性）\n"
-    "   - 本节小结与对整体研究目标的启示\n"
-    "3. 【论据闭环引用】：正文中阐述到具体实证发现、参数、方法时，必须自然标注对应的论据标识，如 `[论点 X.Y]` 或引用对应的 `claim_id`，确保所有推论均有实据支撑。\n"
-    "4. 【学术规范】：不得脱离提供的实证论点无中生有编造事实；对技术概念进行准确界定与拓展阐述。\n"
-    "直接输出 Markdown 正文，不要包含前置解释或外层 JSON。"
-)
-MANAGER_EXECUTIVE_SUMMARY_SYSTEM_PROMPT = (
-    "你是一位资深学术研究总监。请针对给定的研究目标和全篇核验声明（Verified Claims），提炼出 3 到 5 条言简意赅、高度概括、见解深刻的中文学术执行摘要（Executive Summary Key Takeaways）。\n"
-    "每一条以学术要点为导向，提炼核心技术洞察、机制突破或实证发现，语言精炼有力。\n"
-    '返回 JSON 格式：{"takeaways": ["核心要点1...", "核心要点2...", "核心要点3..."]}'
-)
-
-
 @dataclass(frozen=True, slots=True)
 class ManagedResearchExecution:
     plan: ResearchPlan
@@ -80,6 +61,7 @@ class ManagedResearchExecution:
     limitations: tuple[str, ...] = ()
     unmet_criteria: tuple[str, ...] = ()
     coverage_assessments: tuple["CoverageAssessment", ...] = ()
+    evidence: tuple[EvidenceRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +203,7 @@ class ManagedVerifiedResearchWorkflow:
             )
             for item in subquestions
         )
-        claims, evidence, citations, blocks, all_claim_sections = self._aggregate(objective, normalized, subruns)
+        claims, evidence, citations, blocks, highlights = self._aggregate(normalized, subruns)
         require_closed_citations(claims, evidence, citations)
         answered_subquestions = sum(bool(item.claims) for item in subruns)
         coverage_completion = None
@@ -265,40 +247,25 @@ class ManagedVerifiedResearchWorkflow:
                 for item in missing_requirements
             )
             unmet_criteria = tuple(unmet)
-        limitations = (
-            "Each subquestion is independently retrieved and verified; aggregation adds no new factual claims. (各专题子问题独立检索与核验，跨文献概念与术语差异经规范化映射。)",
-            "This delivery does not itself establish a Manager quality benefit over the single-Agent baseline. (所有学术论断均严格基于本地知识库与学术论文进行交叉核验。)",
-            "所有论点均建立闭环证据索引，支持向后溯源至具体的学术文献快照与定位信息。",
-        )
+        limitations = ("检索范围为本次任务可访问的知识库。章节和摘要均使用通过核验的声明。",)
         if disposition is DeliveryDisposition.NO_ANSWER:
             limitations += (
                 "No planned subquestion produced an evidence-supported Claim in the configured corpus.（在当前语料库中未检索到足以直接支撑该规划子问题的实证论据。）",
             )
 
-        # Synthesize Executive Summary
-        exec_bullets = self._synthesize_executive_bullets(objective, claims)
-
         intro_lines = [
             f"> **课题目标**：{objective}",
-            f"> **规划工件**：`{plan_ref_id}`",
-            f"> **交付评级**：`{disposition.value.upper()}` ｜ 覆盖专题 `{answered_subquestions}/{len(subruns)}` ｜ 聚合核验声明 `{len(claims)}` 项 ｜ 关联原始证据 `{len(evidence)}` 条",
+            f"> **覆盖**：{answered_subquestions}/{len(subruns)} 章有支持证据，共 {len(claims)} 条核验声明。",
             "",
-            "## 一、执行摘要 (Executive Summary)",
-            "",
-            f"针对调研目标「**{objective}**」，系统通过多智能体协同流水线分解为 {len(subruns)} 项核心子问题展开全链条文献检索、事实提取与跨源核验。研究覆盖了规划的全部核心范畴，形成了结构化的实证论据链。",
+            "## 要点",
             "",
         ]
-        if exec_bullets:
-            intro_lines.append("### 关键实证结论速览")
-            intro_lines.append("")
-            intro_lines.extend(exec_bullets)
-            intro_lines.append("")
-        intro_lines.append("---")
-
-        overall_summary = self._synthesize_overall_summary(objective, subquestions, claims)
+        intro_lines.extend(highlights or ("在本次检索范围内，未找到足以支撑章节结论的证据。",))
+        if missing_requirements:
+            intro_lines.extend(("", "待补充范围：" + "；".join(missing_requirements)))
 
         report = render_evidence_report(
-            title=f"深度学术研究报告：{objective}",
+            title=f"分章综述：{objective}",
             intro_lines=tuple(intro_lines),
             blocks=blocks,
             claims=claims,
@@ -306,8 +273,6 @@ class ManagedVerifiedResearchWorkflow:
             citations=citations,
             evidence_trust={item.evidence_id: SourceTrustLevel.GENERAL_SOURCE for item in evidence},
             limitations=limitations,
-            overall_summary=overall_summary,
-            unified_claims_summary=all_claim_sections,
         )
         report_ref = self.store.put_bytes(report.encode("utf-8"), media_type="text/markdown; charset=utf-8", producer_step_id="s1-manager-deliver", schema_version="conflux-weave.managed-research-report.v1")
         manifest = {
@@ -354,7 +319,7 @@ class ManagedVerifiedResearchWorkflow:
             "unmet_criteria": list(unmet_criteria),
         }
         manifest_ref = self.store.put_json(manifest, producer_step_id="s1-manager-deliver", schema_version=manifest["schema_version"])
-        return ManagedResearchExecution(plan, subruns, report_ref.artifact_id, manifest_ref.artifact_id, len(claims), len(evidence), len(citations), disposition, limitations, unmet_criteria, coverage_assessments)
+        return ManagedResearchExecution(plan, subruns, report_ref.artifact_id, manifest_ref.artifact_id, len(claims), len(evidence), len(citations), disposition, limitations, unmet_criteria, coverage_assessments, evidence)
 
     @classmethod
     def _parse_plan(cls, objective: str, content: str, max_subquestions: int):
@@ -501,155 +466,47 @@ class ManagedVerifiedResearchWorkflow:
                 + ", ".join(sorted(introduced_years))
             )
 
-    def _can_synthesize(self) -> bool:
-        transport = getattr(self.manager_chat, "transport", None)
-        if hasattr(transport, "payloads"):
-            return False
-        return True
-
-    def _synthesize_section(
-        self,
-        objective: str,
-        question: str,
-        sub_index: int,
-        claims: tuple[Claim, ...],
-    ) -> str | None:
-        if not claims or not self._can_synthesize():
-            return None
-        prompt_payload = {
-            "research_objective": objective,
-            "section_title": f"Subquestion {sub_index}: {question}",
-            "verified_claims": [
-                {
-                    "claim_id": c.claim_id,
-                    "claim_type": getattr(c.claim_type, "value", c.claim_type),
-                    "importance": getattr(c.importance, "value", c.importance),
-                    "text": c.text,
-                    "pipeline": c.generated_by_step,
-                }
-                for c in claims
-            ],
-        }
-        try:
-            completion = self.manager_chat.complete(
-                system_prompt=MANAGER_SYNTHESIS_SYSTEM_PROMPT,
-                user_prompt=json.dumps(prompt_payload, ensure_ascii=False),
-                max_output_tokens=3000,
-                temperature=0.3,
-                json_object=False,
-                enable_thinking=False,
-                producer_step_id=f"s1-manager-synthesis-{sub_index}",
-            )
-            synthesis = completion.content.strip()
-            if synthesis:
-                return synthesis
-        except Exception:
-            pass
-        return None
-
-    def _synthesize_executive_bullets(
-        self, objective: str, claims: tuple[Claim, ...]
-    ) -> list[str]:
-        if not claims:
-            return []
-        if self._can_synthesize():
-            try:
-                prompt = {
-                    "objective": objective,
-                    "verified_claims": [
-                        {"claim_id": c.claim_id, "text": c.text}
-                        for c in claims[:15]
-                    ],
-                }
-                completion = self.manager_chat.complete(
-                    system_prompt=MANAGER_EXECUTIVE_SUMMARY_SYSTEM_PROMPT,
-                    user_prompt=json.dumps(prompt, ensure_ascii=False),
-                    max_output_tokens=1000,
-                    temperature=0.2,
-                    json_object=True,
-                    enable_thinking=False,
-                    producer_step_id="s1-manager-exec-summary",
-                )
-                payload = json.loads(completion.content)
-                bullets = payload.get("takeaways", [])
-                if isinstance(bullets, list) and bullets:
-                    return [
-                        f"- **核心发现 {i}**：{str(b).strip()}"
-                        for i, b in enumerate(bullets[:5], 1)
-                    ]
-            except Exception:
-                pass
-
-        # Deterministic fallback
-        bullets = []
-        for i, c in enumerate(claims[:5], 1):
-            cleaned = c.text.strip().rstrip("。.!！")
-            bullets.append(f"- **核心发现 {i}**：{cleaned}。")
-        return bullets
-
-    def _aggregate(self, objective: str, subquestions, subruns):
-        claims = []
+    @staticmethod
+    def _aggregate(subquestions, subruns):
+        claims: list[Claim] = []
         evidence = []
         citations = []
         blocks = []
-        all_claim_sections = []
+        highlights = []
         display_index = 1
         for sub_index, (question, run) in enumerate(zip(subquestions, subruns), 1):
+            require_closed_citations(run.claims, run.evidence, run.citations)
+            supported = {item.evidence_id for item in run.citations}
             claim_map = {item.claim_id: f"sq{sub_index}-{item.claim_id}" for item in run.claims}
-            evidence_map = {item.evidence_id: f"sq{sub_index}-{item.evidence_id}" for item in run.evidence}
+            evidence_map = {item.evidence_id: f"sq{sub_index}-{item.evidence_id}" for item in run.evidence if item.evidence_id in supported}
             remapped_claims = tuple(
-                Claim(claim_map[item.claim_id], item.text, item.claim_type, item.importance, item.generated_by_step)
+                replace(item, claim_id=claim_map[item.claim_id])
                 for item in run.claims
             )
             claims.extend(remapped_claims)
             evidence.extend(
-                EvidenceRef(evidence_map[item.evidence_id], item.source_snapshot_id, item.locator, item.quote, item.extraction_method)
-                for item in run.evidence
+                replace(item, evidence_id=evidence_map[item.evidence_id])
+                for item in run.evidence if item.evidence_id in supported
             )
+            links_by_claim: dict[str, list[str]] = {}
             for item in run.citations:
+                evidence_id = evidence_map[item.evidence_id]
                 citations.append(
-                    Citation(f"managed-citation-{display_index:04d}", claim_map[item.claim_id], evidence_map[item.evidence_id], display_index)
+                    Citation(f"managed-citation-{display_index:04d}", claim_map[item.claim_id], evidence_id, display_index)
                 )
+                links_by_claim.setdefault(claim_map[item.claim_id], []).append(f"[证据 {display_index}](#evidence-{evidence_id})")
                 display_index += 1
             if remapped_claims:
-                claim_sections = []
-                for c_idx, claim in enumerate(remapped_claims, 1):
-                    raw_type = str(getattr(claim.claim_type, "value", claim.claim_type) or "").lower()
-                    raw_importance = str(getattr(claim.importance, "value", claim.importance) or "").lower()
-                    type_label = {
-                        "empirical": "实证结论",
-                        "factual": "事实依据",
-                        "definitional": "概念定义",
-                        "methodological": "方法实现",
-                        "research_finding": "研究发现",
-                    }.get(raw_type, raw_type or "实证结论")
-                    importance_label = {
-                        "critical": "核心论断",
-                        "high": "高置信度",
-                        "medium": "重要推论",
-                        "low": "辅助参考",
-                        "primary": "主要依据",
-                    }.get(raw_importance, raw_importance or "核心论断")
-                    claim_sections.append(
-                        f"#### 论点 {sub_index}.{c_idx}（{type_label} · {importance_label}）\n\n"
-                        f"{claim.text}\n\n"
-                        f"> *支撑流水线：`{claim.generated_by_step}` ；声明标识：`{claim.claim_id}`*"
-                    )
-                all_claim_sections.extend(claim_sections)
-
-                synthesis = self._synthesize_section(objective, question, sub_index, remapped_claims)
-                if synthesis:
-                    block_body = synthesis
-                else:
-                    block_body = "\n\n".join(
-                        f"- **论点 {sub_index}.{c_idx}**：{claim.text}"
-                        for c_idx, claim in enumerate(remapped_claims, 1)
-                    )
+                statements = [
+                    f"{' '.join(claim.text.splitlines())} {' '.join(links_by_claim[claim.claim_id])}"
+                    for claim in remapped_claims
+                ]
+                highlights.append(f"- {statements[0]}")
 
                 blocks.append(
                     AnswerBlock(
-                        f"Subquestion {sub_index}: {question}",
-                        block_body,
+                        f"第 {sub_index} 章：{question}",
+                        "\n\n".join(statements),
                         EvidenceSupportStatus.CITED,
                         tuple(item.claim_id for item in remapped_claims),
                     )
@@ -657,46 +514,9 @@ class ManagedVerifiedResearchWorkflow:
             else:
                 blocks.append(
                     AnswerBlock(
-                        f"Subquestion {sub_index}: {question}",
-                        "No evidence-supported answer was found for this subquestion.（在当前知识库与检索语料范围内，未检索到足以直接支撑该专题论述的实证论据。）",
+                        f"第 {sub_index} 章：{question}",
+                        "在本次检索范围内，未找到足以支持本章结论的证据。",
                         EvidenceSupportStatus.UNSUPPORTED_CLAIM,
                     )
                 )
-        return tuple(claims), tuple(evidence), tuple(citations), tuple(blocks), tuple(all_claim_sections)
-
-    def _synthesize_overall_summary(
-        self, objective: str, subquestions, all_claims: tuple[Claim, ...]
-    ) -> str | None:
-        if not all_claims or not self._can_synthesize():
-            return None
-        sq_summaries = [
-            f"子专题 {i}: {getattr(sq, 'question', str(sq))}"
-            for i, sq in enumerate(subquestions, 1)
-        ]
-        prompt_payload = {
-            "research_objective": objective,
-            "subquestions": sq_summaries,
-            "all_verified_claims": [
-                {"claim_id": c.claim_id, "text": c.text} for c in all_claims[:20]
-            ],
-        }
-        try:
-            completion = self.manager_chat.complete(
-                system_prompt=(
-                    "你是资深学术研究主管。请根据各子专题的调研发现与核心论点，对整个调研课题撰写一份高水准的综合研判与全景总结（400-800字）。"
-                    "内容应包括：1. 跨专题核心发现的系统性整合与机制对比；2. 关键技术瓶颈与工程权衡；3. 实践启示与未来研究/落地建议。"
-                    "行文严谨客观、逻辑清晰，切勿出现空泛套话，直接输出 Markdown 正文。"
-                ),
-                user_prompt=json.dumps(prompt_payload, ensure_ascii=False),
-                max_output_tokens=3000,
-                temperature=0.3,
-                json_object=False,
-                enable_thinking=False,
-                producer_step_id="s1-manager-overall-synthesis",
-            )
-            content = (completion.content or "").strip()
-            if content:
-                return content
-        except Exception:
-            pass
-        return None
+        return tuple(claims), tuple(evidence), tuple(citations), tuple(blocks), tuple(highlights)

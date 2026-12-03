@@ -21,7 +21,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from conflux_weave.documents import document_page_label, document_title_from_segments
-from conflux_weave.provider import OpenAICompatibleChatAdapter
+from conflux_weave.provider import OpenAICompatibleChatAdapter, ProviderPortError
 from conflux_weave.runtime.artifacts import LocalArtifactStore
 
 
@@ -49,8 +49,7 @@ RAG_SYSTEM_PROMPT = (
     "标注。片段未覆盖的方面，在结尾用一小段明确说明知识库未覆盖，不要编造。"
     "回答使用与问题相同的语言，不写与片段无关的客套话。"
 )
-# 确定性后检（零模型调用）：首答未通过时带反馈重试一次，仍未通过则按原文
-# 交付并在响应与上下文工件中显式标注降级。
+# 首答未通过时带反馈重试一次，仍未通过则只交付有出处的检索摘录。
 RAG_MAX_ATTEMPTS = 2
 RAG_MIN_BODY_CHARS = 120  # 2-3 个片段时的正文长度底线
 RAG_MIN_BODY_CHARS_RICH = 300  # ≥4 个片段时的正文长度底线
@@ -90,7 +89,7 @@ def _check_rag_answer(answer: str, snippet_count: int) -> tuple[str, ...]:
         violations.append(f"引用编号超出片段范围：{invalid}")
     cited = len(indexes) - len(invalid)
     required = (snippet_count + 1) // 2
-    if snippet_count >= 2 and cited < required:
+    if cited < required:
         violations.append(f"仅实际引用 {cited}/{snippet_count} 个片段，至少需要 {required} 个")
     if snippet_count >= 4:
         floor = RAG_MIN_BODY_CHARS_RICH
@@ -98,7 +97,9 @@ def _check_rag_answer(answer: str, snippet_count: int) -> tuple[str, ...]:
         floor = RAG_MIN_BODY_CHARS
     else:
         floor = 0
-    if len(stripped) < floor:
+    if not stripped:
+        violations.append("正文为空")
+    elif len(stripped) < floor:
         violations.append(f"正文长度 {len(stripped)} 低于底线 {floor}")
     return tuple(violations)
 
@@ -110,24 +111,6 @@ def _rag_retry_feedback(violations: tuple[str, ...]) -> str:
         "引用编号只能是所提供片段的编号，标注在依托该片段的判断句句末，"
         "并确保至少一半片段被实际引用；正文保持充实。"
     )
-
-
-def _normalize_rag_citations(answer: str, snippet_count: int) -> str:
-    """Keep provider citation markers closed over the snippets supplied to it."""
-    if snippet_count <= 0:
-        return answer
-
-    def replace(match: re.Match[str]) -> str:
-        index = int(match.group(1))
-        if 1 <= index <= snippet_count:
-            return match.group(0)
-        # Providers sometimes copy bibliography numbering from the source PDF.
-        # Fold that accidental numbering back into the bounded snippet set so
-        # the delivered answer cannot link to a citation that does not exist.
-        normalized = ((index - 1) % snippet_count) + 1
-        return f"[{normalized}]"
-
-    return CITATION_INDEX_PATTERN.sub(replace, answer)
 
 
 class ChatService:
@@ -682,7 +665,7 @@ class ChatService:
             conversation_mode=conversation_mode,
         )
         input_persist_ms = int((time.monotonic() - input_persist_started) * 1000)
-        history = self.conversation(conversation, limit=HISTORY_MESSAGE_LIMIT)
+        history = self.conversation(conversation, limit=HISTORY_MESSAGE_LIMIT) if allowed_docs is None else ()
         context_blocks = [f"{message.role}: {message.content}" for message in history]
         snippet_blocks = [
             f"[{item['index']}] chunk `{item['chunk_id']}` "
@@ -752,7 +735,7 @@ class ChatService:
         completion = None
         answer = ""
         system_prompt = f"{RAG_SYSTEM_PROMPT}\n{depth_instruction}".strip()
-        if self._memory_agent is not None:
+        if self._memory_agent is not None and allowed_docs is None:
             mem_ctx = self._memory_agent.format_prompt_context(
                 user_id="user_default",
                 conversation_id=conversation,
@@ -763,28 +746,40 @@ class ChatService:
 
         provider_started = time.monotonic()
         provider_attempts = 0
+        provider_failed = False
         for attempt in range(RAG_MAX_ATTEMPTS):
             provider_attempts += 1
-            completion = self._chat.complete(
-                system_prompt=system_prompt,
-                user_prompt=(
-                    base_user_prompt if attempt == 0
-                    else base_user_prompt + _rag_retry_feedback(violations)
-                ),
-                images=vision_payload_images or None,
-                max_output_tokens=4096,
-                temperature=0.2,
-                json_object=False,
-                enable_thinking=False,
-                producer_step_id="chat-rag" if attempt == 0 else "chat-rag-retry",
-            )
-            answer = (completion.content or "").strip()[:MAX_CONTENT_CHARS] or "(空回答)"
+            try:
+                completion = self._chat.complete(
+                    system_prompt=system_prompt,
+                    user_prompt=(
+                        base_user_prompt if attempt == 0
+                        else base_user_prompt + _rag_retry_feedback(violations)
+                    ),
+                    images=vision_payload_images or None,
+                    max_output_tokens=4096,
+                    temperature=0.2,
+                    json_object=False,
+                    enable_thinking=False,
+                    producer_step_id="chat-rag" if attempt == 0 else "chat-rag-retry",
+                )
+            except ProviderPortError as exc:
+                violations = (exc.code,)
+                provider_failed = True
+                break
+            answer = (completion.content or "").strip()[:MAX_CONTENT_CHARS]
             violations = _check_rag_answer(answer, len(snippets))
             if not violations:
                 break
-        answer = _normalize_rag_citations(answer, len(snippets))
-        violations = _check_rag_answer(answer, len(snippets))
-        if filtered_image_assets and multimodal_intent and "![" not in answer:
+        if violations:
+            excerpts = []
+            for item in snippets:
+                text = " ".join(item["text"].split())
+                excerpt = re.sub(r"([\\`*_{}\[\]<>()#!|])", r"\\\1", text[:400])
+                excerpts.append(f"> {excerpt}{'…' if len(text) > 400 else ''} [{item['index']}]")
+            prefix = "生成服务不可用。" if provider_failed else "未能生成引文校验通过的回答。"
+            answer = prefix + "可查阅下列原文摘录：\n\n" + "\n\n".join(excerpts)
+        elif filtered_image_assets and multimodal_intent and "![" not in answer:
             high_conf_images = [
                 img for img in filtered_image_assets
                 if (img.get("raw_score", 0.0) >= 0.55 or img.get("score", 0.0) >= 0.014)
@@ -810,11 +805,6 @@ class ChatService:
             source_lines.append(
                 f"- [{item['index']}] 《{title}》[本地], {document_page_label(item['locator'])}"
             )
-        if violations:
-            source_lines.append(
-                "- ⚠ 回答未通过确定性校验（" + "；".join(violations)
-                + "），已按模型原文交付。"
-            )
         content = (
             answer
             + "\n\n---\n**来源（知识库片段 · 未核验聚合）**\n"
@@ -835,7 +825,7 @@ class ChatService:
                     "answer_checks": {
                         "status": "passed" if not violations else "degraded",
                         "violations": list(violations),
-                        "attempts": 1 if not violations else RAG_MAX_ATTEMPTS,
+                        "attempts": provider_attempts,
                     },
                 },
                 producer_step_id="chat-rag",
@@ -852,7 +842,7 @@ class ChatService:
         output_persist_ms = int((time.monotonic() - output_persist_started) * 1000)
 
         memory_candidates = ()
-        if self._memory_agent is not None:
+        if self._memory_agent is not None and not provider_failed:
             cands = self._memory_agent.extract_candidates(
                 normalized,
                 user_id="user_default",
@@ -868,7 +858,7 @@ class ChatService:
             "mode": assistant.mode,
             "content": assistant.content,
             "created_at": assistant.created_at,
-            "provider_response_id": completion.response_id,
+            "provider_response_id": completion.response_id if completion else "",
             "verification": VERIFICATION_UNVERIFIED_AGGREGATION,
             "checks": {
                 "status": "passed" if not violations else "degraded",

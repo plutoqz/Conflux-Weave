@@ -287,6 +287,9 @@ def test_library_search_uses_latin_word_boundaries_and_returns_snippet(tmp_path)
     assert "UReCoM" in response["items"][0]["match_snippet"]
     overview = asyncio.run(route(app, "/api/v1/library")())
     assert all("searchable_text" not in item for item in overview["items"])
+    assert overview["imported"] == 0
+    assert overview["index_available"] is False
+    assert next(item for item in overview["items"] if item["title"] == "actual")["status"] == "index_unavailable"
     assert overview["processing"] == 1
     assert overview["failed"] == 1
 
@@ -428,4 +431,172 @@ def test_search_library_papers_respects_limit_and_natural_language(tmp_path, mon
     ))
     assert cjk_response["status"] in {"success", "partial", "no_results"}
     assert cjk_response["query_understanding"]["status"] == "heuristic_fallback"
+
+
+def test_arxiv_search_caps_provider_request_without_rejecting_display_limit(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    from conflux_weave.paper_discovery import ARXIV_MAX_RESULTS
+
+    requested = []
+    item = ArxivPaper("2501.00001", "Quantum error correction", "Results on quantum error correction.", ("A",), "2025-01-01", "2025-01-02", "https://arxiv.org/abs/2501.00001", "https://arxiv.org/pdf/2501.00001", ("quant-ph",))
+
+    class CappedArxiv:
+        def __init__(self, store):
+            pass
+
+        def search(self, query, *, max_results):
+            requested.append(max_results)
+            if max_results > ARXIV_MAX_RESULTS:
+                raise ValueError("max_results exceeds provider limit")
+            return SimpleNamespace(papers=(item,), cache_hit=False)
+
+    from types import SimpleNamespace
+    monkeypatch.setattr("conflux_weave.server.ArxivSearchAdapter", CappedArxiv)
+    repository = SQLiteRuntimeRepository(tmp_path / "runtime.sqlite3", LocalArtifactStore(tmp_path / "artifacts"))
+    client = TestClient(create_app(repository, PassiveRuntime(), enable_worker=False))
+    response = client.post("/api/v1/library/papers/search", params={"query": "2501.00001", "sources": "arxiv", "limit": 100})
+    assert response.status_code == 200, response.text
+    assert requested == [ARXIV_MAX_RESULTS]
+    assert response.json()["items"][0]["arxiv_id"] == "2501.00001"
+
+
+def test_first_document_is_indexed_without_a_seed_manifest(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+    from conflux_weave.indexing import LanceDBDenseIndex
+    from conflux_weave.provider import ProviderHttpResponse, UrllibProviderTransport
+    from conflux_weave.server import build_local_app
+
+    monkeypatch.setenv("CONFLUX_WEAVE_PROVIDER_BASE_URL", "https://fixture.example/v1")
+    monkeypatch.setenv("CONFLUX_WEAVE_PROVIDER_API_KEY", "fixture")
+    monkeypatch.setenv("CONFLUX_WEAVE_PROVIDER_MODEL", "fixture")
+    calls = []
+
+    def simulated_post(self, url, *, headers, body, timeout_seconds):
+        calls.append(url)
+        request = json.loads(body)
+        if url.endswith("/embeddings"):
+            result = {"data": [{"index": index, "embedding": [1.0, 0.0]} for index in range(len(request["input"]))]}
+        else:
+            assert url.endswith("/rerank")
+            result = {"results": [{"index": 0, "relevance_score": 1.0}]}
+        return ProviderHttpResponse(200, json.dumps(result).encode(), {})
+
+    monkeypatch.setattr(UrllibProviderTransport, "post", simulated_post)
+
+    def client():
+        return TestClient(build_local_app(
+            database=tmp_path / "runtime.sqlite3",
+            artifact_root=tmp_path / "artifacts",
+            workspace_root=tmp_path / "workspace",
+            corpus_manifest=tmp_path / "missing-manifest.json",
+            lancedb_root=tmp_path / "lancedb",
+            dotenv_path=None,
+            enable_worker=False,
+        ))
+
+    first = client()
+    empty = first.post("/api/v1/library/search", params={"query": "soil moisture"})
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["text_hits_count"] == 0
+    assert not calls
+
+    uploaded = first.post(
+        "/api/v1/library/documents",
+        params={"filename": "observations.md"},
+        headers={"Content-Type": "text/markdown"},
+        content=b"# Field observations\n\nMaize yield was higher with greater soil moisture.",
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    document = uploaded.json()
+    assert document["status"] == "knowledge_ready"
+
+    reopened = client()
+    hit = reopened.post("/api/v1/library/search", params={"query": "soil moisture"})
+    assert hit.status_code == 200, hit.text
+    assert hit.json()["text_hits_count"] == 1
+    assert hit.json()["fused_hits"][0]["source_snapshot_id"] == document["source_snapshot_id"]
+
+    index_route = f"/api/v1/library/documents/{document['document_id']}/index"
+    before = len(calls)
+    assert reopened.post(index_route).json()["added_count"] == 0
+    assert len(calls) == before
+
+    detail = reopened.get(f"/api/v1/library/documents/{document['document_id']}").json()
+    segment_id = detail["segments"][0]["segment_id"]
+    index = LanceDBDenseIndex(tmp_path / "lancedb", table_name="paper_chunks")
+    index.delete((segment_id,))
+    repairing = client()
+    overview = repairing.get("/api/v1/library").json()
+    assert overview["imported"] == 0
+    assert overview["items"][0]["status"] == "index_incomplete"
+    assert overview["items"][0]["indexed_chunk_count"] == 0
+    assert repairing.get("/api/v1/library/search", params={"status": "ready"}).json()["total"] == 0
+    repair = repairing.post(index_route)
+    assert repair.status_code == 200, repair.text
+    assert repair.json()["added_count"] == 1
+    assert repairing.get("/api/v1/library").json()["imported"] == 1
+
+
+def test_seed_document_repair_embeds_only_missing_chunks_and_respects_removal(tmp_path):
+    from starlette.testclient import TestClient
+    from conflux_weave.hybrid_retrieval import HybridRetrievalPipeline
+    from conflux_weave.indexing import LanceDBDenseIndex, load_chunks
+    from conflux_weave.provider import ProviderPortError
+
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    repository = SQLiteRuntimeRepository(tmp_path / "runtime.sqlite3", store)
+    segments = store.put_json(
+        {"segments": [
+            {"segment_id": "seed:1", "text": "A vector is already present.", "locator": {"page": 1}},
+            {"segment_id": "seed:2", "text": "A vector is missing.", "locator": {"page": 2}},
+        ]},
+        producer_step_id="test",
+        schema_version="conflux-weave.document-segments.v1",
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"files": [{
+        "document_id": "seed",
+        "relative_path": "seed.md",
+        "status": "imported",
+        "segments_artifact_id": segments.artifact_id,
+    }]}), encoding="utf-8")
+    documents = load_chunks(manifest_path, store)
+    index = LanceDBDenseIndex(tmp_path / "lancedb")
+    index.publish(documents[:1], ((0.0, 1.0),))
+    calls = []
+
+    def embed(texts, **kwargs):
+        calls.append(texts)
+        if len(calls) == 1:
+            raise ProviderPortError(
+                code="provider_network_failed", message="Fixture offline", retryable=True,
+                recovery_action="Retry the fixture request.",
+            )
+        return SimpleNamespace(vectors=((1.0, 0.0),), request_artifact=segments, response_artifact=segments)
+
+    pipeline = HybridRetrievalPipeline(documents, index, SimpleNamespace(embed=embed), None)
+    client = TestClient(create_app(
+        repository, PassiveRuntime(), enable_worker=False, retrieval_pipeline=pipeline,
+        config_paths={"corpus_manifest": str(manifest_path)},
+    ))
+    route_path = "/api/v1/library/documents/seed"
+    detail = client.get(route_path).json()
+    assert detail["metadata"]["status"] == "index_incomplete"
+    assert detail["metadata"]["indexed_chunk_count"] == 1
+    assert len(detail["segments"]) == 2
+
+    failure = client.post(route_path + "/index")
+    assert failure.status_code == 502
+    assert "Fixture offline" in failure.json()["message"]
+    assert client.get(route_path).json()["metadata"]["status"] == "index_incomplete"
+    assert client.post(route_path + "/index").json()["added_count"] == 1
+    assert client.post(route_path + "/index").json()["added_count"] == 0
+    assert calls == [["A vector is missing."]] * 2
+    assert client.get("/api/v1/library/search", params={"status": "ready"}).json()["total"] == 1
+    assert index.table.search().where("chunk_id = 'seed:1'").to_list()[0]["vector"] == [0.0, 1.0]
+
+    removed = client.post("/api/v1/library/documents/batch", json={"action": "remove", "document_ids": ["seed"]})
+    assert removed.json()["deleted_count"] == 2
+    assert client.get(route_path).json()["metadata"]["status"] == "parsed"
+    assert load_chunks(manifest_path, store, tmp_path / "library-registry.json") == ()
 

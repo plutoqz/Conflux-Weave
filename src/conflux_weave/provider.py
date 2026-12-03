@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import os
+import socket
+import ssl
+import struct
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Protocol
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -37,6 +43,7 @@ class ProviderConfig:
     engine_model: str | None = None
     # 多模态图片向量模型（P2.1）
     image_embedding_model: str | None = None
+    ipv4_route: tuple[int, str] | None = None
 
     @classmethod
     def from_environment(cls, dotenv_path: Path | None = None) -> ProviderConfig:
@@ -77,9 +84,22 @@ class ProviderConfig:
             raise ProviderConfigurationError(
                 "CONFLUX_WEAVE_PROVIDER_BASE_URL must be an HTTPS URL"
             )
+        ipv4_route = None
+        route_setting = read_setting("CONFLUX_WEAVE_PROVIDER_IPV4_ROUTE")
+        if route_setting:
+            try:
+                interface, address = route_setting.split("@", 1)
+                ipv4_route = int(interface), str(ipaddress.IPv4Address(address))
+                if os.name != "nt" or not 0 < ipv4_route[0] <= 0xffffffff:
+                    raise ValueError
+            except ValueError as exc:
+                raise ProviderConfigurationError(
+                    "CONFLUX_WEAVE_PROVIDER_IPV4_ROUTE requires a Windows interface index and provider IPv4 as index@address"
+                ) from exc
         return cls(base_url=base_url.rstrip("/"), api_key=api_key, model=model,
                    embedding_model=embedding_model, reranker_model=reranker_model,
-                   engine_model=engine_model, image_embedding_model=image_embedding_model)
+                   engine_model=engine_model, image_embedding_model=image_embedding_model,
+                   ipv4_route=ipv4_route)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +125,44 @@ class UrllibProviderTransport:
     # 允许深度研究在同一适配器上并发提交彼此独立的准备阶段调用。
     supports_concurrent_requests = True
 
+    def __init__(self, config: ProviderConfig | None = None) -> None:
+        self._route = config.ipv4_route if config else None
+        self._origin = urlparse(config.base_url).netloc if self._route and config else None
+        self._ssl_context = ssl.create_default_context() if self._route else None
+
+    def _post_via_interface(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float,
+    ) -> ProviderHttpResponse:
+        parsed = urlparse(url)
+        interface_index, ipv4 = self._route
+
+        def connect(address, timeout, source_address):
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                raw.settimeout(timeout)
+                # Windows IP_UNICAST_IF takes the interface index in network byte order.
+                raw.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_UNICAST_IF", 31), struct.pack("!I", interface_index))
+                raw.connect((ipv4, address[1]))
+                return raw
+            except OSError:
+                raw.close()
+                raise
+
+        # The original hostname remains the TLS SNI, certificate identity and HTTP host.
+        conn = http.client.HTTPSConnection(
+            parsed.hostname, parsed.port, timeout=timeout_seconds, context=self._ssl_context,
+        )
+        conn._create_connection = connect
+        try:
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            conn.request("POST", path, body=body, headers=dict(headers))
+            response = conn.getresponse()
+            return ProviderHttpResponse(response.status, response.read(), dict(response.getheaders()))
+        finally:
+            conn.close()
+
     def post(
         self,
         url: str,
@@ -113,8 +171,12 @@ class UrllibProviderTransport:
         body: bytes,
         timeout_seconds: float,
     ) -> ProviderHttpResponse:
-        request = Request(url, data=body, headers=dict(headers), method="POST")
         try:
+            if self._route:
+                parts = urlparse(url)
+                if parts.scheme == "https" and parts.netloc == self._origin:
+                    return self._post_via_interface(url, headers, body, timeout_seconds)
+            request = Request(url, data=body, headers=dict(headers), method="POST")
             with urlopen(request, timeout=timeout_seconds) as response:
                 return ProviderHttpResponse(
                     status_code=response.status,
@@ -127,13 +189,51 @@ class UrllibProviderTransport:
                 body=exc.read(),
                 headers=dict(exc.headers.items()) if exc.headers else {},
             )
-        except (URLError, TimeoutError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise ProviderPortError(
                 code="provider_network_failed",
                 message=f"Provider request failed: {exc}",
                 retryable=True,
                 recovery_action="检查 Provider 网络和服务状态后显式创建新 Run。",
             ) from exc
+
+
+class ProviderConnections:
+    """Latest observed request to each effective provider endpoint in this process."""
+
+    def __init__(self) -> None:
+        self._results: dict[str, tuple[bool, str, str | None]] = {}
+
+    def record(self, service: str, ok: bool, code: str | None = None) -> None:
+        self._results[service] = ok, datetime.now(UTC).isoformat(), code
+
+    def status(self, service: str, *, configured: bool) -> dict[str, str | None]:
+        result = self._results.get(service) if configured else None
+        status = "untested" if configured else "unconfigured"
+        if result is None:
+            return {"status": status, "checked_at": None, "code": None}
+        ok, checked_at, code = result
+        return {"status": "reachable" if ok else "failed", "checked_at": checked_at, "code": code}
+
+
+class ObservedProviderTransport(UrllibProviderTransport):
+    def __init__(self, config: ProviderConfig, connections: ProviderConnections, service: str) -> None:
+        super().__init__(config)
+        self._url = config.base_url + {"chat": "/chat/completions", "embedding": "/embeddings"}[service]
+        self._connections = connections
+        self._service = service
+
+    def post(self, url: str, *, headers: Mapping[str, str], body: bytes, timeout_seconds: float) -> ProviderHttpResponse:
+        try:
+            result = super().post(url, headers=headers, body=body, timeout_seconds=timeout_seconds)
+        except ProviderPortError as exc:
+            if url == self._url:
+                self._connections.record(self._service, False, exc.code)
+            raise
+        if url == self._url:
+            ok = result.status_code == 200
+            self._connections.record(self._service, ok, None if ok else f"http_{result.status_code}")
+        return result
 
 
 class ProviderConfigurationError(ValueError):
@@ -186,7 +286,7 @@ class OpenAICompatibleChatAdapter:
     ) -> None:
         self.artifact_store = artifact_store
         self.config = config
-        self.transport = transport or UrllibProviderTransport()
+        self.transport = transport or UrllibProviderTransport(config)
         self.timeout_seconds = timeout_seconds
 
     def complete(
@@ -378,7 +478,7 @@ class OpenAICompatibleEmbeddingAdapter:
 
     def __init__(self, artifact_store: LocalArtifactStore, config: ProviderConfig, *, transport: ProviderHttpTransport | None = None, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS, model: str | None = None) -> None:
         self.artifact_store, self.config = artifact_store, config
-        self.transport = transport or UrllibProviderTransport()
+        self.transport = transport or UrllibProviderTransport(config)
         self.timeout_seconds = timeout_seconds
         self.model = model or config.embedding_model or "text-embedding-v4"
 
@@ -417,7 +517,7 @@ class RerankResult:
 class OpenAICompatibleRerankerAdapter:
     def __init__(self, artifact_store: LocalArtifactStore, config: ProviderConfig, *, transport: ProviderHttpTransport | None = None, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS, model: str | None = None) -> None:
         self.artifact_store, self.config = artifact_store, config
-        self.transport = transport or UrllibProviderTransport()
+        self.transport = transport or UrllibProviderTransport(config)
         self.timeout_seconds = timeout_seconds
         self.model = model or config.reranker_model or "qwen3-rerank"
 

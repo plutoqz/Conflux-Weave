@@ -31,6 +31,7 @@ export interface RunSummary {
   is_terminal?: boolean;
   user_state?: string;
   workflow_version?: string;
+  delivery_disposition?: "complete" | "partial" | "no_answer" | null;
   query?: string;
   created_at: string;
   updated_at: string;
@@ -103,6 +104,7 @@ export interface RunProgress {
 
 export interface RunDetail {
   run_id: string;
+  workflow_version?: string;
   task_id: string;
   state?: string;
   status?: string;
@@ -119,6 +121,7 @@ export interface RunDetail {
   research_context?: {
     query?: string;
     objective?: string;
+    document_ids?: string[];
   };
   task_input?: {
     query?: string;
@@ -183,15 +186,24 @@ export interface HealthReady {
   checks?: HealthCheckItem[];
   corpus_scope?: string;
   provider_ready?: boolean;
+  model_services?: Record<"chat" | "embedding", {
+    status: "unconfigured" | "untested" | "reachable" | "failed";
+    checked_at: string | null;
+    code: string | null;
+  }> | null;
 }
 
 export interface LibraryDocument {
   document_id: string;
+  record_id?: string;
+  segments_artifact_id?: string;
   title: string;
   source_type: string;
   created_at: string;
   relative_path?: string;
   chunk_count?: number;
+  indexed_chunk_count: number | null;
+  searchable: boolean;
   segment_count?: number;
   character_count?: number;
   size_bytes?: number;
@@ -204,6 +216,24 @@ export interface LibraryDocument {
   error?: string;
 }
 
+export interface SourceLocation {
+  path: string;
+  line: number;
+  symbol: string;
+}
+
+export interface ProjectSourceGuide {
+  source_files: number;
+  parsed_files: number;
+  support_files: number;
+  unscanned_files: number;
+  unreadable: string[];
+  unresolved_entries: string[];
+  entries: Array<{ label: string; location: SourceLocation }>;
+  call_count: number;
+  calls: Array<{ caller: SourceLocation; target: SourceLocation; reachable: boolean }>;
+}
+
 export interface LibraryOverview {
   total: number;
   imported: number;
@@ -212,6 +242,7 @@ export interface LibraryOverview {
   character_count: number;
   size_bytes: number;
   source_counts?: Record<string, number>;
+  index_available: boolean;
   index_status: string;
   manifest?: string;
   items: LibraryDocument[];

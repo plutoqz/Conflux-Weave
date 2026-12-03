@@ -128,9 +128,10 @@ def test_overview_stats_endpoint(tmp_path):
     data = res.json()
     assert "runs" in data
     assert "total" in data["runs"]
-    assert "success_rate" in data["runs"]
+    assert data["runs"]["success_rate"] is None
     assert "corpus" in data
-    assert "total_documents" in data["corpus"]
+    assert data["corpus"]["total_documents"] == 0
+    assert data["corpus"]["indexed_documents"] == 0
 
 
 def test_browse_folder_endpoint_safe(tmp_path, monkeypatch):

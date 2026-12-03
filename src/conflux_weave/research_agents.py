@@ -6,6 +6,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from conflux_weave.core import BudgetLedger, DeliveryDisposition
 from conflux_weave.evidence import (
@@ -35,6 +36,10 @@ EVIDENCE_QUOTE_CHARS = 3600
 MAX_CANDIDATE_CLAIMS = 12
 MAX_SEARCH_QUERIES = 4
 QUERY_PLAN_TOKENS = 800
+REPORTED_RATE = re.compile(
+    r"(?<![\d.])([+\-−]?\d+(?:\.\d+)?)\s*(%|％|percentage\s+points?\b|percent\b|个百分点)",
+    re.IGNORECASE,
+)
 
 QUERY_PLANNER_SYSTEM_PROMPT = (
     "You plan keyword queries for a hybrid BM25 + dense academic paper retrieval "
@@ -80,6 +85,16 @@ class ResearchExecution:
     unmet_criteria: tuple[str, ...] = ()
 
 
+def _reported_rates(text: str) -> set[tuple[Decimal, str]]:
+    return {
+        (
+            Decimal(value.replace("−", "-")),
+            "points" if unit.startswith("percentage") or unit == "个百分点" else "percent",
+        )
+        for value, unit in REPORTED_RATE.findall(text.casefold())
+    }
+
+
 def _parse_verifier_assessments(
     content: str,
     claims: tuple[Claim, ...],
@@ -95,8 +110,8 @@ def _parse_verifier_assessments(
     if not isinstance(raw_assessments, list):
         raise ValueError("Verifier assessments must be a list")
 
-    known_claims = {item.claim_id for item in claims}
-    known_evidence = {item.evidence_id for item in evidence}
+    known_claims = {item.claim_id: item for item in claims}
+    known_evidence = {item.evidence_id: item for item in evidence}
     assessments = []
     normalization_warnings = []
     required_fields = {
@@ -112,17 +127,18 @@ def _parse_verifier_assessments(
         claim_id = item["claim_id"]
         if claim_id not in known_claims:
             raise ValueError("Verifier returned an unknown Claim ID")
+        relation = EvidenceRelation(item["relation"])
+        verdict = AssessmentVerdict(item["verdict"])
+        accepted = verdict is AssessmentVerdict.ACCEPTED and relation is EvidenceRelation.SUPPORTS
         raw_evidence_ids = item["evidence_ids"]
-        if not isinstance(raw_evidence_ids, list) or not raw_evidence_ids:
-            raise ValueError("Verifier assessment must cite Evidence")
-        if any(not isinstance(value, str) for value in raw_evidence_ids):
-            raise ValueError("Verifier Evidence IDs must be strings")
+        if not isinstance(raw_evidence_ids, list) or any(not isinstance(value, str) for value in raw_evidence_ids):
+            raise ValueError("Verifier Evidence IDs must be a list of strings")
         evidence_ids = tuple(
             dict.fromkeys(
                 value for value in raw_evidence_ids if value in known_evidence
             )
         )
-        if not evidence_ids:
+        if not evidence_ids and accepted:
             raise ValueError("Verifier assessment has no known Evidence ID")
         unknown_evidence_ids = tuple(
             dict.fromkeys(
@@ -139,18 +155,24 @@ def _parse_verifier_assessments(
         rationale = item["rationale"]
         if not isinstance(rationale, str) or not rationale.strip():
             raise ValueError("Verifier assessment must include a rationale")
+        if accepted:
+            cited_rates = set().union(*(_reported_rates(known_evidence[key].quote) for key in evidence_ids))
+            if _reported_rates(known_claims[claim_id].text) - cited_rates:
+                verdict = AssessmentVerdict.UNCERTAIN
+                relation = EvidenceRelation.INSUFFICIENT
+                rationale = "A reported percentage or percentage-point value could not be verified in the cited excerpts."
         assessments.append(
             ClaimAssessment(
                 claim_id,
                 evidence_ids,
-                EvidenceRelation(item["relation"]),
-                AssessmentVerdict(item["verdict"]),
+                relation,
+                verdict,
                 rationale.strip(),
                 response_artifact_id,
             )
         )
     assessed_claims = [item.claim_id for item in assessments]
-    if len(assessed_claims) != len(known_claims) or set(assessed_claims) != known_claims:
+    if len(assessed_claims) != len(known_claims) or set(assessed_claims) != set(known_claims):
         raise ValueError("Verifier must assess every Claim exactly once")
     assessment_ref = store.put_json(
         {
@@ -319,8 +341,9 @@ class VerifiedResearchWorkflow:
             else None
         )
         if retrieve_chk is not None:
+            retrieve_checkpoint_id = retrieve_chk["output_artifact_id"]
             retrieve_chk_data = json.loads(
-                self.store.read_bytes(retrieve_chk["output_artifact_id"])
+                self.store.read_bytes(retrieve_checkpoint_id)
             )
             retrieval_artifact_id = retrieve_chk_data["retrieval_artifact_id"]
             evidence = tuple(
@@ -352,6 +375,7 @@ class VerifiedResearchWorkflow:
                 producer_step_id="s1-research-retrieval",
                 schema_version="conflux-weave.research-retrieve-checkpoint.v1",
             )
+            retrieve_checkpoint_id = retrieve_chk_artifact.artifact_id
             if repository and run_id and step_id:
                 repository.record_step_checkpoint(
                     run_id,
@@ -368,9 +392,8 @@ class VerifiedResearchWorkflow:
         retrieval_ref_obj = type("_Ref", (), {"artifact_id": retrieval_artifact_id})()
 
         # ---------------- Phase 3: claim ----------------
-        evidence_key = ",".join(item.evidence_id for item in evidence)
         claim_input_digest = hashlib.sha256(
-            f"claim:{objective.strip()}:{evidence_key}".encode()
+            f"claim:{objective.strip()}:{retrieve_checkpoint_id}".encode()
         ).hexdigest()
         claim_chk = (
             repository.reuse_step_checkpoint(run_id, "claim", claim_input_digest)
@@ -378,8 +401,9 @@ class VerifiedResearchWorkflow:
             else None
         )
         if claim_chk is not None:
+            claim_checkpoint_id = claim_chk["output_artifact_id"]
             claim_chk_data = json.loads(
-                self.store.read_bytes(claim_chk["output_artifact_id"])
+                self.store.read_bytes(claim_checkpoint_id)
             )
             claims = tuple(Claim(**item) for item in claim_chk_data["claims"])
             research_refs = list(claim_chk_data.get("research_refs", []))
@@ -394,6 +418,7 @@ class VerifiedResearchWorkflow:
                 producer_step_id="s1-research-draft",
                 schema_version="conflux-weave.research-claim-checkpoint.v1",
             )
+            claim_checkpoint_id = claim_chk_artifact.artifact_id
             if repository and run_id and step_id:
                 repository.record_step_checkpoint(
                     run_id,
@@ -419,9 +444,9 @@ class VerifiedResearchWorkflow:
             )
 
         # ---------------- Phase 4: verify ----------------
-        claim_key = ",".join(item.claim_id for item in claims)
+        # Claim and Evidence numbering restarts for every subquestion.
         verify_input_digest = hashlib.sha256(
-            f"verify:{claim_key}:{evidence_key}".encode()
+            f"verify:{claim_checkpoint_id}:{retrieve_checkpoint_id}".encode()
         ).hexdigest()
         verify_chk = (
             repository.reuse_step_checkpoint(run_id, "verify", verify_input_digest)
@@ -429,8 +454,9 @@ class VerifiedResearchWorkflow:
             else None
         )
         if verify_chk is not None:
+            verify_checkpoint_id = verify_chk["output_artifact_id"]
             verify_chk_data = json.loads(
-                self.store.read_bytes(verify_chk["output_artifact_id"])
+                self.store.read_bytes(verify_checkpoint_id)
             )
             claims = tuple(Claim(**item) for item in verify_chk_data["claims"])
             assessments = tuple(
@@ -483,6 +509,7 @@ class VerifiedResearchWorkflow:
                 producer_step_id="s1-research-verify",
                 schema_version="conflux-weave.research-verify-checkpoint.v1",
             )
+            verify_checkpoint_id = verify_chk_artifact.artifact_id
             if repository and run_id and step_id:
                 repository.record_step_checkpoint(
                     run_id,
@@ -539,10 +566,8 @@ class VerifiedResearchWorkflow:
         require_closed_citations(accepted_claims, accepted_evidence, citations)
 
         # ---------------- Phase 5: synthesize ----------------
-        accepted_claim_key = ",".join(c.claim_id for c in accepted_claims)
-        citation_key = ",".join(cit.citation_id for cit in citations)
         synth_input_digest = hashlib.sha256(
-            f"synthesize:{accepted_claim_key}:{citation_key}".encode()
+            f"synthesize:{verify_checkpoint_id}:{retrieve_checkpoint_id}:{enable_writer}".encode()
         ).hexdigest()
         synth_chk = (
             repository.reuse_step_checkpoint(run_id, "synthesize", synth_input_digest)
@@ -616,7 +641,7 @@ class VerifiedResearchWorkflow:
             else ""
         )
         write_input_digest = hashlib.sha256(
-            f"write:{objective.strip()}:{accepted_claim_key}:{cards_key}".encode()
+            f"write:{objective.strip()}:{synth_input_digest}:{cards_key}".encode()
         ).hexdigest()
         write_chk = (
             repository.reuse_step_checkpoint(run_id, "write", write_input_digest)
@@ -843,7 +868,7 @@ class VerifiedResearchWorkflow:
                     EvidenceRef(
                         f"evidence-{index:04d}",
                         hit.source_snapshot_id or "",
-                        hit.locator or {},
+                        {**(hit.locator or {}), **({"segment_id": doc_id} if doc_id else {})},
                         text,
                         "hybrid-lancedb-rerank-page-chunk-v2",
                         modality="text",
@@ -876,6 +901,12 @@ class VerifiedResearchWorkflow:
             if not repair
             else "Repair the claims once. Return JSON {claims:[{text,evidence_ids}]}; remove or narrow every rejected/uncertain claim using only supplied evidence."
         )
+        system_prompt += (
+            " Preserve the level at which an operation or effect was observed: choosing elements inside a group is"
+            " not the same as choosing which groups to keep. Separate proposed mechanisms from measured effects."
+            " For a measured result, identify the tested configuration and reference condition whenever they"
+            " materially change the result. Distinguish the fraction that remains from the fraction removed."
+        )
         if fix_note:
             # 一次 schema 修复重试（W3.2.1，深度研究专用）：起草输出契约违规时带上
             # 具体违规反馈再试一次，两次都失败由调用方落入未核验交付。
@@ -900,7 +931,23 @@ class VerifiedResearchWorkflow:
     def _verify(self, claims: tuple[Claim, ...], evidence: tuple[EvidenceRef, ...], *, round_number: int):
         prompt={"claims":[asdict(item) for item in claims],"evidence":[asdict(item) for item in evidence],"instruction":"Return assessments for every claim with claim_id,evidence_ids,relation supports|contradicts|context|insufficient,verdict accepted|rejected|uncertain,rationale."}
         def call(step_id: str, extra: str = ""):
-            return self.chat.complete(system_prompt="Act as an independent evidence verifier. Accept only claims directly supported by the quoted evidence. Return JSON {assessments:[...]}. Every evidence_id must exactly match an evidence_id supplied by the user." + extra,user_prompt=json.dumps(prompt,ensure_ascii=False),max_output_tokens=4096,temperature=0,json_object=True,enable_thinking=False,producer_step_id=step_id)
+            return self.chat.complete(
+                system_prompt=(
+                    "Verify the claims against the quoted passages. Inspect the subject, action, unit of operation,"
+                    " setting, comparison and outcome of each claim separately. Evidence for an effect within a group"
+                    " does not support an effect on which groups are selected. Reject a claim that changes the"
+                    " granularity, direction, denominator or tested setting, even when the same terms or numbers appear."
+                    " Shared topic and plausible inference are not direct support. Include only the evidence IDs"
+                    " whose excerpts directly support the statement. In the rationale cite the shortest decisive"
+                    " phrase from the evidence or identify the specific element that lacks support. Check for"
+                    " conflicting excerpts and accept disagreement only when attributed to the corresponding sources."
+                    " If an unsupported claim has no relevant passage, return an empty evidence_ids array;"
+                    " an accepted claim must include at least one supporting Evidence ID."
+                    " Return JSON {assessments:[...]}. Every evidence_id must match an ID in the input." + extra
+                ),
+                user_prompt=json.dumps(prompt,ensure_ascii=False), max_output_tokens=4096, temperature=0,
+                json_object=True, enable_thinking=False, producer_step_id=step_id,
+            )
         def parse(completion, step_id: str):
             return _parse_verifier_assessments(
                 completion.content,
@@ -938,7 +985,7 @@ class VerifiedResearchWorkflow:
                     "fused_hits": [{"hit_id": h.hit_id, "score": h.score, "rank": h.rank, "modality": h.modality, "source_snapshot_id": h.source_snapshot_id, "asset_id": h.asset_id, "page": h.page, "locator": h.locator} for h in run.fused_hits],
                     "text_run": run_payload(run.text_run) if run.text_run is not None else None,
                 }
-            return {"query":run.query,"rerank_status":run.rerank_status,"bm25":rows(run.bm25),"dense":rows(run.dense),"hybrid":rows(run.hybrid),"final":rows(run.final),"embedding_request":run.embedding_request_artifact,"embedding_response":run.embedding_response_artifact,"rerank_request":run.rerank_request_artifact,"rerank_response":run.rerank_response_artifact}
+            return {"query":run.query,"rerank_status":run.rerank_status,"dense_unavailable_reason":run.dense_unavailable_reason,"bm25":rows(run.bm25),"dense":rows(run.dense),"hybrid":rows(run.hybrid),"final":rows(run.final),"embedding_request":run.embedding_request_artifact,"embedding_response":run.embedding_response_artifact,"rerank_request":run.rerank_request_artifact,"rerank_response":run.rerank_response_artifact}
         merged_rows = [{"chunk_id":getattr(hit, "document_id", getattr(hit, "hit_id", "")),"score":hit.score,"rank":getattr(hit, "rank", idx),"source_snapshot_id":hit.source_snapshot_id,"locator":hit.locator,"modality":getattr(hit, "modality", "text")} for idx, hit in enumerate(merged_hits, 1)]
         return {"queries":list(queries),"runs":[run_payload(run) for run in runs],"final":merged_rows}
 

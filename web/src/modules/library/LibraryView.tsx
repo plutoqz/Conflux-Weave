@@ -40,32 +40,38 @@ import { api } from "@/services/api";
 import { cn } from "@/lib/utils";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import type { LibraryDocument, PaperItem } from "@/types/workbench";
-import { PaperReadingV2Modal } from "./PaperReadingV2Modal";
-import { CrossPaperCompareModal } from "./CrossPaperCompareModal";
+import { DocumentComparisonDialog } from "./DocumentComparisonDialog";
 
-export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = ({ onOpenNote }) => {
-  const { setSection, setActiveScopeDocIds } = useWorkbenchStore();
-  const [activeTab, setActiveTab] = useState<"documents" | "multimodal" | "assets" | "papers">("documents");
-  const [selectedPaperForReading, setSelectedPaperForReading] = useState<PaperItem | null>(null);
-  const [isReadingV2Open, setIsReadingV2Open] = useState(false);
-  const [isCompareModalOpen, setIsCompareModalOpen] = useState(false);
+export const LibraryView: React.FC = () => {
+  const { setSection, setActiveScopeDocIds, setIsNewTaskOpen, openNoteStudio, libraryEntry, setLibraryEntry } = useWorkbenchStore();
+  const [activeTab, setActiveTab] = useState<"documents" | "multimodal" | "assets" | "papers">(libraryEntry === "papers" ? "papers" : "documents");
+  const [comparison, setComparison] = useState<LibraryDocument[]>([]);
+  const [docsState, setDocsState] = useState<"loading" | "ready" | "failed">("loading");
+  const [libraryMessage, setLibraryMessage] = useState("");
   const [documents, setDocuments] = useState<LibraryDocument[]>([]);
   const [docFilter, setDocFilter] = useState<"active" | "archived" | "deleted">("active");
+  const [missingIndexOnly, setMissingIndexOnly] = useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [indexingDocIds, setIndexingDocIds] = useState<Record<string, boolean>>({});
+  const [indexErrors, setIndexErrors] = useState<Record<string, string>>({});
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
+  const selectedDocuments = documents.filter((document) => selectedDocIds.has(document.document_id));
+  const canStudySelection = docFilter === "active" && selectedDocuments.length > 0 && selectedDocuments.every((doc) => doc.searchable);
+  const missingIndexCount = documents.filter((doc) => doc.status === "index_incomplete").length;
   const [docSearchQuery, setDocSearchQuery] = useState("");
   const filteredDocuments = React.useMemo(() => {
-    if (!docSearchQuery.trim()) return documents;
     const q = docSearchQuery.trim().toLowerCase();
     return documents.filter(
       (d) =>
-        d.title?.toLowerCase().includes(q) ||
-        d.document_id?.toLowerCase().includes(q) ||
-        d.source_type?.toLowerCase().includes(q)
+        (!missingIndexOnly || d.status === "index_incomplete") &&
+        (!q ||
+          d.title?.toLowerCase().includes(q) ||
+          d.relative_path?.toLowerCase().includes(q) ||
+          d.document_id?.toLowerCase().includes(q) ||
+          d.source_type?.toLowerCase().includes(q))
     );
-  }, [documents, docSearchQuery]);
+  }, [documents, docSearchQuery, missingIndexOnly]);
   const [paperSourcesWarning, setPaperSourcesWarning] = useState<string | null>(null);
   const [overviewStats, setOverviewStats] = useState<{
     total: number;
@@ -75,6 +81,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
     character_count: number;
     size_bytes: number;
     source_counts: Record<string, number>;
+    index_available: boolean;
     index_status: string;
   }>({
     total: 0,
@@ -84,12 +91,14 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
     character_count: 0,
     size_bytes: 0,
     source_counts: {},
+    index_available: false,
     index_status: "未建立索引",
   });
 
   const refreshDocuments = async (filter = docFilter) => {
     try {
       const res = await api.getDocuments(filter);
+      setDocsState("ready");
       setDocuments(res.items || []);
       setOverviewStats({
         total: res.total ?? (res.items || []).length,
@@ -99,10 +108,11 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
         character_count: res.character_count ?? 0,
         size_bytes: res.size_bytes ?? 0,
         source_counts: res.source_counts ?? {},
-        index_status: res.index_status || (res.imported ? `${res.imported} 份资料可用` : "未就绪"),
+        index_available: res.index_available,
+        index_status: res.index_status,
       });
     } catch {
-      // keep current list
+      setDocsState("failed");
     }
   };
   const handleDocLifecycle = async (documentId: string, action: "archive" | "delete" | "restore") => {
@@ -118,26 +128,35 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
     const file = e.target.files?.[0];
     if (!file) return;
     setUploading(true);
+    setLibraryMessage("");
     try {
-      await api.uploadLibraryDocument(file);
+      const result = await api.uploadLibraryDocument(file);
       await refreshDocuments();
-      alert(`文献《${file.name}》已成功解析入库并触发索引构建！`);
+      setLibraryMessage(result.status === "knowledge_ready" ? "全文已导入并加入索引。" : "全文已导入，可阅读原文。索引未就绪。");
     } catch (err: any) {
-      alert(`上传失败: ${err.message}`);
+      setLibraryMessage(err?.payload?.code === "document_index_failed"
+        ? "全文已保存，可以阅读。索引失败，请在资料条目中重试。"
+        : `导入失败：${err.message}`);
+      await refreshDocuments();
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
 
-  const handleReindexDoc = async (docId: string) => {
+  const handleReindexDoc = async ({ document_id: docId, title }: LibraryDocument) => {
     setIndexingDocIds((prev) => ({ ...prev, [docId]: true }));
+    setIndexErrors((prev) => ({ ...prev, [docId]: "" }));
+    setLibraryMessage("");
     try {
-      await api.reindexLibraryDocument(docId);
+      const result = await api.reindexLibraryDocument(docId);
       await refreshDocuments();
-      alert("资料已完成重新索引构建，已在知识库中就绪！");
-    } catch (err: any) {
-      alert(`重建索引失败: ${err.message}`);
+      setLibraryMessage(result.added_count
+        ? `《${title}》索引已更新，新增 ${result.added_count} 段。`
+        : `《${title}》索引已完整。`);
+    } catch (err) {
+      await refreshDocuments();
+      setIndexErrors((prev) => ({ ...prev, [docId]: err instanceof Error ? err.message : String(err) }));
     } finally {
       setIndexingDocIds((prev) => ({ ...prev, [docId]: false }));
     }
@@ -177,6 +196,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
     text_hits_count: number;
     image_hits_count: number;
     fusion_strategy: string;
+    dense_unavailable_reason?: string | null;
     fused_hits: any[];
   } | null>(null);
   const [modalityFilter, setModalityFilter] = useState<"all" | "text" | "image">("all");
@@ -199,8 +219,9 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
   const [selectedPaperIds, setSelectedPaperIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    api.getDocuments(docFilter).then((res) => setDocuments(res.items || [])).catch(() => {});
-  }, []);
+    if (libraryEntry === "import") fileInputRef.current?.click();
+    if (libraryEntry !== "documents") setLibraryEntry("documents");
+  }, [libraryEntry, setLibraryEntry]);
 
   const loadAssets = async () => {
     setAssetsLoading(true);
@@ -222,14 +243,19 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
     }
   }, [activeTab]);
 
-  const [importingPaperIds, setImportingPaperIds] = useState<Record<string, "fetching" | "done" | "failed">>({});
+  const [importingPaperIds, setImportingPaperIds] = useState<Record<string, string>>({});
+  const [paperDocumentIds, setPaperDocumentIds] = useState<Record<string, string>>({});
   const [batchImporting, setBatchImporting] = useState(false);
 
   const handleImportPaper = async (paper: PaperItem, action: "fulltext" | "metadata" = "fulltext") => {
     setImportingPaperIds((prev) => ({ ...prev, [paper.id]: "fetching" }));
     try {
       const res = await api.importPaper(paper, action);
-      setImportingPaperIds((prev) => ({ ...prev, [paper.id]: "done" }));
+      setImportingPaperIds((prev) => ({ ...prev, [paper.id]: res.status }));
+      if (res.document_id && (res.status === "parsed" || res.status === "knowledge_ready")) {
+        const id = res.document_id;
+        setPaperDocumentIds((prev) => ({ ...prev, [paper.id]: id }));
+      }
       await refreshDocuments();
       alert(res.message || (action === "metadata" ? "论文元数据已保存！" : "论文全文已成功获取并解析入库，文献库已自动刷新！"));
     } catch (err: any) {
@@ -309,7 +335,6 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
     setBatchImporting(true);
     const selected = papers.filter((p) => selectedPaperIds.has(p.id));
     let metadataSaved = 0;
-    let fulltextObtained = 0;
     let parseCompleted = 0;
     let indexReady = 0;
     let failedCount = 0;
@@ -318,18 +343,20 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
       try {
         const res = await api.importPaper(paper, "fulltext");
         if (res.status === "knowledge_ready") {
-          fulltextObtained++;
           parseCompleted++;
           indexReady++;
         } else if (res.status === "parsed") {
-          fulltextObtained++;
           parseCompleted++;
-        } else if (res.status === "metadata") {
+        } else if (res.status === "metadata_saved") {
           metadataSaved++;
         } else {
-          indexReady++;
+          failedCount++;
         }
-        setImportingPaperIds((prev) => ({ ...prev, [paper.id]: "done" }));
+        setImportingPaperIds((prev) => ({ ...prev, [paper.id]: res.status }));
+        if (res.document_id && (res.status === "parsed" || res.status === "knowledge_ready")) {
+          const id = res.document_id;
+          setPaperDocumentIds((prev) => ({ ...prev, [paper.id]: id }));
+        }
       } catch {
         failedCount++;
         setImportingPaperIds((prev) => ({ ...prev, [paper.id]: "failed" }));
@@ -412,7 +439,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border/80 pb-4">
         <div>
           <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">Library</span>
-          <h1 className="text-2xl font-serif-academic font-bold text-foreground">文献资料库与知识资产</h1>
+          <h1 className="text-2xl font-semibold text-foreground">资料库</h1>
         </div>
 
         <div className="flex flex-wrap items-center space-x-1.5 bg-muted/60 p-1 rounded-lg">
@@ -425,7 +452,14 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                 : "text-muted-foreground hover:text-foreground"
             )}
           >
-            本地文档库 ({documents.length})
+            我的资料
+          </button>
+          <button
+            onClick={() => setActiveTab("papers")}
+            aria-pressed={activeTab === "papers"}
+            className={cn("px-3 py-1.5 rounded-md text-xs transition", activeTab === "papers" ? "bg-background text-foreground shadow-xs font-semibold" : "text-muted-foreground hover:text-foreground")}
+          >
+            找论文
           </button>
           <button
             onClick={() => setActiveTab("multimodal")}
@@ -437,7 +471,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
             )}
           >
             <Sparkles className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-            <span>多模态RAG检索</span>
+            <span>搜正文与图表</span>
           </button>
           <button
             onClick={() => setActiveTab("assets")}
@@ -449,30 +483,21 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
             )}
           >
             <ImageIcon className="h-3.5 w-3.5 text-emerald-800 dark:text-emerald-300" />
-            <span>图表资产画廊 ({allAssets.length > 0 ? allAssets.length : "查看"})</span>
-          </button>
-          <button
-            onClick={() => setActiveTab("papers")}
-            className={cn(
-              "px-3 py-1.5 rounded-md text-xs font-serif-academic transition",
-              activeTab === "papers"
-                ? "bg-background text-foreground shadow-xs font-semibold border border-border/60"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            多源论文发现 (OA Papers)
+            <span>图表</span>
           </button>
         </div>
       </div>
 
       {/* Library KPI Summary Band */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      {activeTab === "documents" && docsState === "ready" && totalCount > 0 && <details className="text-sm text-muted-foreground">
+      <summary className="cursor-pointer">资料统计</summary>
+      <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="p-3 rounded-xl border border-border/70 bg-card shadow-2xs">
           <span className="text-xs sm:text-sm font-serif-academic font-medium text-foreground/80 block">资料总数</span>
           <strong className="text-base sm:text-lg font-mono font-bold text-foreground">{totalCount}</strong>
         </div>
         <div className="p-3 rounded-xl border border-border/70 bg-card shadow-2xs">
-          <span className="text-xs sm:text-sm font-serif-academic font-medium text-foreground/80 block">知识库可用</span>
+          <span className="text-xs sm:text-sm font-serif-academic font-medium text-foreground/80 block">已建索引占比</span>
           <strong className="text-base sm:text-lg font-mono font-bold text-emerald-800 dark:text-emerald-300">{availabilityPercent}</strong>
         </div>
         <div className="p-3 rounded-xl border border-border/70 bg-card shadow-2xs">
@@ -492,12 +517,15 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
           <strong className="text-base sm:text-lg font-mono font-bold text-foreground">{sourcesDisplay}</strong>
         </div>
       </div>
+      </details>}
 
       {/* Tab 1: Documents Panel */}
       {activeTab === "documents" && (
         <div className="space-y-6" id="library-documents-panel">
           {/* Charts Row */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {docsState === "ready" && totalCount > 0 && <details className="text-sm text-muted-foreground">
+          <summary className="cursor-pointer">来源与篇幅</summary>
+          <div className="mt-3 grid grid-cols-1 lg:grid-cols-2 gap-6">
             <Card className="shadow-xs">
               <CardHeader className="p-4 pb-1">
                 <span className="text-xs font-mono uppercase tracking-wider text-foreground/70 font-semibold">Composition</span>
@@ -522,13 +550,14 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
               </CardContent>
             </Card>
           </div>
+          </details>}
 
           {/* Document Cards Grid */}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm sm:text-base font-serif-academic font-semibold text-foreground">
-                  已收录文献列表 ({docSearchQuery ? `${filteredDocuments.length} / ${documents.length}` : documents.length})
+                  已收录文献列表 ({docSearchQuery || missingIndexOnly ? `${filteredDocuments.length} / ${documents.length}` : documents.length})
                 </h3>
                 <input
                   type="file"
@@ -545,7 +574,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                   className="h-7 px-2 text-xs font-serif-academic gap-1.5 border-emerald-700/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
                 >
                   {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-                  <span>{uploading ? "正在解析上传..." : "上传本地文献 (PDF / MD)"}</span>
+                  <span>{uploading ? "正在导入…" : "导入 PDF / Markdown"}</span>
                 </Button>
               </div>
 
@@ -563,9 +592,9 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {([
-                  ["active", "进行中"],
+                  ["active", "在库"],
                   ["archived", "已归档"],
                   ["deleted", "回收站"],
                 ] as const).map(([value, label]) => (
@@ -573,6 +602,8 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                     key={value}
                     onClick={() => {
                       setDocFilter(value);
+                      setSelectedDocIds(new Set());
+                      setMissingIndexOnly(false);
                       refreshDocuments(value);
                     }}
                     className={cn(
@@ -585,16 +616,36 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                     {label}
                   </button>
                 ))}
+                {docFilter === "active" && (missingIndexCount > 0 || missingIndexOnly) && (
+                  <Button
+                    size="sm"
+                    variant={missingIndexOnly ? "secondary" : "outline"}
+                    aria-pressed={missingIndexOnly}
+                    onClick={() => {
+                      setMissingIndexOnly(!missingIndexOnly);
+                      setSelectedDocIds(new Set());
+                    }}
+                    className="h-7 px-2 text-xs"
+                  >
+                    <Filter aria-hidden="true" />索引缺失 ({missingIndexCount})
+                  </Button>
+                )}
               </div>
 
               {selectedDocIds.size > 0 && (
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-semibold text-emerald-800 dark:text-emerald-300">
                     已选 {selectedDocIds.size} 项
                   </span>
+                  {selectedDocuments.length === 2 && selectedDocuments.every((doc) => doc.segments_artifact_id && (doc.chunk_count ?? 0) > 0) && (
+                    <Button size="sm" variant="outline" onClick={() => setComparison(selectedDocuments)}>
+                      <Scale />并排阅读
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={docFilter !== "active" || !overviewStats.index_available || selectedDocuments.some((doc) => !doc.chunk_count)}
                     onClick={() => handleBatchDocAction("index")}
                     className="h-6 text-[11px] px-2 border-emerald-600/40 text-emerald-800 dark:text-emerald-300"
                   >
@@ -603,6 +654,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={docFilter !== "active" || !overviewStats.index_available || selectedDocuments.some((doc) => !doc.indexed_chunk_count)}
                     onClick={() => handleBatchDocAction("remove")}
                     className="h-6 text-[11px] px-2 border-amber-600/40 text-amber-800 dark:text-amber-300"
                   >
@@ -610,6 +662,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                   </Button>
                   <Button
                     size="sm"
+                    disabled={!canStudySelection}
                     onClick={() => {
                       setActiveScopeDocIds(Array.from(selectedDocIds));
                       setSection("chat");
@@ -619,6 +672,11 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                   >
                     <MessageSquare className="h-3 w-3" />
                     <span>以此发起研讨</span>
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={!canStudySelection}
+                    onClick={() => setIsNewTaskOpen(true, selectedDocuments.map((doc) => doc.document_id))}
+                    className="h-7 gap-1 px-2 text-xs">
+                    <FileSearch aria-hidden="true" className="h-3.5 w-3.5" />用所选资料研究
                   </Button>
                   <Button
                     size="sm"
@@ -632,12 +690,20 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
               )}
             </div>
 
-            {filteredDocuments.length === 0 ? (
+            <p role="status" className={cn("text-sm text-muted-foreground", !libraryMessage && "sr-only")}>{libraryMessage}</p>
+            {docsState === "loading" ? <p role="status" className="py-10 text-sm">正在加载资料…</p> : docsState === "failed" ? (
+              <div role="status" className="flex items-center gap-3 py-10 text-sm">
+                无法加载资料库。
+                <Button variant="outline" size="sm" onClick={() => { setDocsState("loading"); void refreshDocuments(); }}>重试</Button>
+              </div>
+            ) : filteredDocuments.length === 0 ? (
               <div className="text-center py-16 text-foreground/70 text-xs sm:text-sm font-serif-academic">
                 {docSearchQuery
                   ? "未找到匹配的本地文献。"
+                  : missingIndexOnly
+                  ? "没有待补建索引的资料。"
                   : docFilter === "active"
-                  ? "本地知识库中尚无论元文档。可通过导入 PDF / Markdown 构建语料库。"
+                  ? "资料库为空。导入本地文件，或从「找论文」获取全文。"
                   : docFilter === "archived"
                   ? "暂无已归档文档。"
                   : "回收站为空。"}
@@ -646,7 +712,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {filteredDocuments.map((doc) => (
                   <div
-                    key={doc.document_id}
+                    key={doc.document_id || doc.record_id}
                     className="rounded-xl border border-border/80 bg-card p-4 shadow-xs top-bevel space-y-3 hover:border-emerald-800/40 transition flex flex-col justify-between"
                   >
                     <div className="space-y-2">
@@ -654,6 +720,8 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                         <div className="flex items-start space-x-2.5 min-w-0">
                           <input
                             type="checkbox"
+                            aria-label={`选择 ${doc.title}`}
+                            disabled={!doc.document_id}
                             checked={selectedDocIds.has(doc.document_id)}
                             onChange={() => toggleDocSelection(doc.document_id)}
                             className="mt-1 h-3.5 w-3.5 rounded border-gray-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
@@ -678,12 +746,6 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                         </Badge>
                       </div>
 
-                      {/* Prevent 70-char SHA256 overflow using break-all & font-mono */}
-                      <div className="text-xs text-foreground/75 font-mono bg-muted/40 p-2 rounded leading-tight break-all border border-border/40 flex items-center justify-between">
-                        <span>ID: {doc.document_id.length > 32 ? `${doc.document_id.slice(0, 16)}...${doc.document_id.slice(-8)}` : doc.document_id}</span>
-                        <span className="text-foreground ml-1 font-semibold whitespace-nowrap">{doc.chunk_count || 0} 切片</span>
-                      </div>
-
                       {/* Dual-track status: lifecycle and index readiness */}
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                         <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-muted-foreground border-border/70">
@@ -692,47 +754,33 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
 
                         {doc.status === "knowledge_ready" ? (
                           <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-emerald-800 dark:text-emerald-300 border-emerald-500/40 bg-emerald-50/50 dark:bg-emerald-950/40">
-                            ✓ 索引就绪 (LanceDB)
+                            索引完整
                           </Badge>
-                        ) : doc.status === "parsed" ? (
-                          <div className="flex items-center gap-1">
-                            <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-amber-800 dark:text-amber-300 border-amber-500/40 bg-amber-50/50 dark:bg-amber-950/40">
-                              未建索引
-                            </Badge>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={indexingDocIds[doc.document_id]}
-                              onClick={() => handleReindexDoc(doc.document_id)}
-                              className="h-5 text-[10px] px-1.5 border-emerald-600/40 text-emerald-800 dark:text-emerald-300 cursor-pointer"
-                            >
-                              {indexingDocIds[doc.document_id] ? "建索引中..." : "加入索引"}
-                            </Button>
-                          </div>
-                        ) : doc.status === "index_failed" ? (
-                          <div className="flex items-center gap-1">
-                            <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-rose-800 dark:text-rose-300 border-rose-500/40 bg-rose-50/50 dark:bg-rose-950/40">
-                              ✗ 索引失败
-                            </Badge>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={indexingDocIds[doc.document_id]}
-                              onClick={() => handleReindexDoc(doc.document_id)}
-                              className="h-5 text-[10px] px-1.5 border-rose-600/40 text-rose-800 dark:text-rose-300 cursor-pointer"
-                            >
-                              {indexingDocIds[doc.document_id] ? "重试中..." : "重试"}
-                            </Button>
-                          </div>
+                        ) : doc.status === "index_incomplete" || doc.status === "parsed" || doc.status === "index_failed" ? (
+                          <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-amber-800 dark:text-amber-300 border-amber-500/40 bg-amber-50/50 dark:bg-amber-950/40">
+                            {doc.status === "index_incomplete"
+                              ? `索引缺 ${(doc.chunk_count ?? 0) - (doc.indexed_chunk_count ?? 0)} / ${doc.chunk_count} 段`
+                              : doc.status === "parsed" ? "未建索引" : "索引失败"}
+                          </Badge>
                         ) : (
                           <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono text-muted-foreground">
-                            {doc.status || "未就绪"}
+                            {doc.status === "metadata_saved" ? "仅元数据"
+                              : doc.status === "oa_unavailable" ? "无开放全文"
+                              : doc.status === "index_unavailable" ? "索引不可用"
+                              : doc.status === "segments_unavailable" ? "正文分段不可读"
+                              : doc.status === "indexing" ? "正在建索引"
+                              : doc.status || "未就绪"}
                           </Badge>
                         )}
                       </div>
+                      {indexErrors[doc.document_id] && (
+                        <p role="status" className="break-words text-xs text-rose-800 dark:text-rose-300">
+                          {indexErrors[doc.document_id]}
+                        </p>
+                      )}
                     </div>
 
-                    <div className="pt-2 border-t border-border/50 flex items-center justify-between">
+                    <div className="pt-2 border-t border-border/50 flex flex-wrap gap-2 items-center justify-between">
                       <div className="flex items-center gap-2.5">
                         {docFilter === "active" ? (
                           <>
@@ -750,8 +798,21 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                           </button>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {docFilter === "active" && overviewStats.index_available && doc.document_id && !!doc.chunk_count &&
+                          (doc.status === "index_incomplete" || doc.status === "parsed" || doc.status === "index_failed" || indexingDocIds[doc.document_id]) && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={indexingDocIds[doc.document_id]}
+                              onClick={() => handleReindexDoc(doc)}
+                              className="h-7 text-xs"
+                            >
+                              {indexingDocIds[doc.document_id] ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Database aria-hidden="true" />}
+                              {indexingDocIds[doc.document_id] ? "正在建索引…" : doc.status === "index_incomplete" ? "补建索引" : doc.status === "index_failed" ? "重试索引" : "加入索引"}
+                            </Button>
+                          )}
+                        {doc.searchable && docFilter === "active" && <Button
                           size="sm"
                           variant="outline"
                           className="h-7 text-xs text-emerald-800 dark:text-emerald-300 font-serif-academic gap-1 border-emerald-600/40 hover:bg-emerald-900/10 cursor-pointer"
@@ -762,38 +823,27 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                           title="限定此文档并发起学术研讨"
                         >
                           <MessageSquare className="h-3.5 w-3.5" />
-                          <span>以此研讨</span>
-                        </Button>
+                          <span>基于此文提问</span>
+                        </Button>}
+                        {doc.document_id && doc.segments_artifact_id && (doc.chunk_count ?? 0) > 0 && <>
                         <Button
                           size="sm"
                           variant="outline"
                           className="h-7 text-xs text-emerald-800 dark:text-emerald-300 font-serif-academic gap-1 border-emerald-600/40 hover:bg-emerald-900/10 cursor-pointer"
-                          onClick={() => {
-                            const isPdf = Boolean(doc.relative_path && doc.relative_path.toLowerCase().endsWith(".pdf"));
-                            setSelectedPaperForReading({
-                              id: doc.document_id,
-                              title: doc.title,
-                              authors: [],
-                              abstract: doc.relative_path || "",
-                              source: doc.source_type || "local",
-                              url: doc.relative_path,
-                              pdf_path: isPdf ? doc.relative_path : undefined,
-                            });
-                            setIsReadingV2Open(true);
-                          }}
-                          title="自适应范式精读与双向引文图谱"
+                          onClick={() => openNoteStudio(doc.document_id, { tab: "source" })}
                         >
-                          <span>🔬 精读 V2</span>
+                          <BookOpen />打开原文
                         </Button>
                         <Button
                           size="sm"
                           variant="ghost"
                           className="h-7 text-xs sm:text-sm text-emerald-800 dark:text-emerald-300 font-serif-academic gap-1.5 hover:bg-emerald-900/10 font-medium"
-                          onClick={() => onOpenNote?.(doc.document_id)}
+                          onClick={() => openNoteStudio(doc.document_id, { tab: "html" })}
                         >
                           <Sparkles className="h-4 w-4" />
-                          <span>AI 研读 / 权威笔记</span>
+                          <span>研读笔记</span>
                         </Button>
+                        </>}
                       </div>
                     </div>
                   </div>
@@ -874,6 +924,9 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
           {/* Multimodal Results Display */}
           {multimodalResults && (
             <div className="space-y-4">
+              {multimodalResults.dense_unavailable_reason && (
+                <p role="status" className="text-xs text-amber-800 dark:text-amber-300">正文向量检索不可用，当前正文结果来自关键词匹配。</p>
+              )}
               {/* Statistics & Modality Filter Bar */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-card rounded-lg border border-border/70 text-xs font-serif-academic">
                 <div className="flex items-center space-x-3">
@@ -1282,17 +1335,6 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                   </Button>
                 )}
 
-                {selectedPaperIds.size >= 2 && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setIsCompareModalOpen(true)}
-                    className="gap-1.5 h-7 text-xs border-emerald-800/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-900/10 cursor-pointer"
-                  >
-                    <Scale className="h-3.5 w-3.5" />
-                    <span>跨论文对比 ({selectedPaperIds.size})</span>
-                  </Button>
-                )}
               </div>
 
               <span className="font-mono text-muted-foreground">检索到 {papers.length} 篇学术成果</span>
@@ -1366,32 +1408,22 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                         size="sm"
                         variant="outline"
                         type="button"
-                        onClick={() => {
-                          setSelectedPaperForReading(paper);
-                          setIsReadingV2Open(true);
-                        }}
-                        className="h-7 text-xs font-serif-academic text-emerald-800 dark:text-emerald-300 border-emerald-800/40 hover:bg-emerald-900/10 cursor-pointer"
-                      >
-                        🔬 论文精读 V2
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        type="button"
-                        disabled={importingPaperIds[paper.id] === "fetching" || batchImporting}
+                        disabled={!!paperDocumentIds[paper.id] || ["fetching", "metadata_saved"].includes(importingPaperIds[paper.id]) || batchImporting}
                         onClick={() => handleImportPaper(paper, "metadata")}
                         className="h-7 text-xs font-serif-academic text-muted-foreground hover:text-foreground"
                       >
-                        🔖 保存元数据
+                        {importingPaperIds[paper.id] === "metadata_saved" ? "已保存元数据" : "保存元数据"}
                       </Button>
                       <Button
                         size="sm"
                         type="button"
                         disabled={importingPaperIds[paper.id] === "fetching" || batchImporting}
-                        onClick={() => handleImportPaper(paper, "fulltext")}
+                        onClick={() => paperDocumentIds[paper.id]
+                          ? openNoteStudio(paperDocumentIds[paper.id], { tab: "source" })
+                          : handleImportPaper(paper, "fulltext")}
                         className={cn(
                           "h-7 text-xs font-serif-academic gap-1.5",
-                          importingPaperIds[paper.id] === "done"
+                          paperDocumentIds[paper.id]
                             ? "bg-emerald-700 hover:bg-emerald-800 text-white"
                             : "bg-emerald-800 hover:bg-emerald-900 text-white"
                         )}
@@ -1401,10 +1433,10 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
                             <Loader2 className="h-3 w-3 animate-spin" />
                             <span>入库中...</span>
                           </>
-                        ) : importingPaperIds[paper.id] === "done" ? (
+                        ) : paperDocumentIds[paper.id] ? (
                           <>
-                            <Check className="h-3 w-3" />
-                            <span>已在知识库</span>
+                            <BookOpen className="h-3 w-3" />
+                            <span>打开原文</span>
                           </>
                         ) : (
                           <>
@@ -1446,17 +1478,7 @@ export const LibraryView: React.FC<{ onOpenNote?: (docId: string) => void }> = (
         </Dialog>
       )}
 
-      <PaperReadingV2Modal
-        paper={selectedPaperForReading}
-        open={isReadingV2Open}
-        onOpenChange={setIsReadingV2Open}
-      />
-
-      <CrossPaperCompareModal
-        papers={papers.filter((p) => selectedPaperIds.has(p.id))}
-        open={isCompareModalOpen}
-        onOpenChange={setIsCompareModalOpen}
-      />
+      <DocumentComparisonDialog documents={comparison} onClose={() => setComparison([])} />
     </div>
   );
 };

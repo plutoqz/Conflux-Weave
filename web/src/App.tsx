@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect } from "react";
 import { Topbar } from "@/components/shell/Topbar";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskDialog } from "@/components/shell/TaskDialog";
@@ -30,12 +30,6 @@ export const App: React.FC = () => {
     openNoteStudio,
     closeNoteStudio,
   } = useWorkbenchStore();
-  const [selectedNoteDocId, setSelectedNoteDocId] = useState<string | null>(null);
-  const [isNoteOpen, setIsNoteOpen] = useState(false);
-
-  const effectiveDocId = activeNoteDocId || selectedNoteDocId;
-  const effectiveOpen = isNoteStudioOpen || isNoteOpen;
-
   // Sync route with window.location.hash
   useEffect(() => {
     const handleHash = () => {
@@ -88,29 +82,26 @@ export const App: React.FC = () => {
   // Initial fetch of runs and health status
   useEffect(() => {
     api.getRuns().then((res) => setRuns(res.items || [])).catch(() => {});
-    api.getHealthReady().then(setHealth).catch(() => {});
     // P6-A3：刷新后恢复上次查看的 Run（任务进行中时刷新不丢上下文）
     try {
       const restored = localStorage.getItem("cw_active_run_id");
       const params = new URLSearchParams(window.location.hash.split("?")[1] || "");
-      if (restored && !params.get("run") && !params.get("run_id")) {
+      if (restored && !/^#\/research\/[^?]+/.test(window.location.hash) && !params.get("run") && !params.get("run_id")) {
         setActiveRunId(restored);
       }
     } catch {}
-  }, [setRuns, setHealth, setActiveRunId]);
+  }, [setRuns, setActiveRunId]);
 
-  const handleOpenNote = (docId: string) => {
-    setSelectedNoteDocId(docId);
-    setIsNoteOpen(true);
-    openNoteStudio(docId);
-  };
-
-  const handleCloseNote = (open: boolean) => {
-    setIsNoteOpen(open);
-    if (!open) {
-      closeNoteStudio();
-    }
-  };
+  useEffect(() => {
+    const refreshHealth = () => void api.getHealthReady().then(setHealth).catch(() => setHealth(null));
+    refreshHealth();
+    const timer = window.setInterval(refreshHealth, 15000);
+    window.addEventListener("focus", refreshHealth);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshHealth);
+    };
+  }, [setHealth]);
 
   return (
     <div className="flex flex-col min-h-screen bg-background text-foreground selection:bg-emerald-500/20 selection:text-emerald-400">
@@ -125,7 +116,7 @@ export const App: React.FC = () => {
           {section === "overview" && <OverviewView />}
           {section === "chat" && <ChatView />}
           {section === "research" && <ResearchView />}
-          {section === "library" && <LibraryView onOpenNote={handleOpenNote} />}
+          {section === "library" && <LibraryView />}
           {section === "projects" && <ProjectsView />}
           {section === "topics" && <TopicsView />}
           {section === "skills" && <SkillsView />}
@@ -137,9 +128,9 @@ export const App: React.FC = () => {
       <TaskDialog />
       <FollowUpDialog />
       <NoteStudioDialog
-        documentId={effectiveDocId}
-        open={effectiveOpen}
-        onOpenChange={handleCloseNote}
+        documentId={activeNoteDocId}
+        open={isNoteStudioOpen}
+        onOpenChange={(open) => { if (!open) closeNoteStudio(); }}
       />
     </div>
   );

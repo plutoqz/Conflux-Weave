@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from conflux_weave.api_contracts import ChatMessageRequest
 from conflux_weave.runtime import LocalArtifactStore as _Store
-from conflux_weave.chat import ChatService, _check_rag_answer, _normalize_rag_citations
+from conflux_weave.chat import ChatService, _check_rag_answer
 from conflux_weave.provider import (
     OpenAICompatibleChatAdapter,
     ProviderConfig,
@@ -192,10 +192,13 @@ def test_rag_answer_retries_once_then_passes_check(tmp_path):
     assert "【重试】" in feedback and "至少需要 1 个" in feedback
     assert result["checks"] == {"status": "passed", "violations": []}
     assert "⚠" not in result["content"]
+    context_file = next(p for p in (tmp_path / "ctx").rglob("*") if p.is_file())
+    context = json.loads(context_file.read_text(encoding="utf-8"))
+    assert context["answer_checks"]["attempts"] == 2
 
 
 def test_rag_answer_degrades_after_failed_retry(tmp_path):
-    weak = "这个问题涉及多个方面，简单来说智能体可以使用技能完成任务。"
+    weak = GOOD_RAG_ANSWER + "不受支持的实验结论 [13]。"
     service, transport, _ = build_rag_service(
         tmp_path, [chat_response(weak, "r1"), chat_response(weak, "r2")]
     )
@@ -205,7 +208,11 @@ def test_rag_answer_degrades_after_failed_retry(tmp_path):
     assert len(transport.requests) == 2  # 首答 + 一次重试，绝不更多
     assert result["checks"]["status"] == "degraded"
     assert result["checks"]["violations"]
-    assert "⚠" in result["content"] and "已按模型原文交付" in result["content"]
+    assert "13" in result["checks"]["violations"][0]
+    assert "不受支持的实验结论" not in result["content"]
+    assert "原文摘录" in result["content"]
+    assert "> Agents use skills to act. [1]" in result["content"]
+    assert result["citations"][0]["index"] == 1
 
 
 def test_rag_check_rejects_out_of_range_citation_and_low_coverage():
@@ -214,10 +221,6 @@ def test_rag_check_rejects_out_of_range_citation_and_low_coverage():
     # 长度达标但 4 个片段只引用 1 个：素材回避
     padded = "长" * 300 + " [1]"
     assert any("仅实际引用" in v for v in _check_rag_answer(padded, 4))
-
-
-def test_rag_citation_normalization_closes_provider_bibliography_numbers():
-    assert _normalize_rag_citations("结论 [1]，补充说明 [13] 和 [15]。", 6) == "结论 [1]，补充说明 [1] 和 [3]。"
 
 
 def test_rag_unavailable_without_retrieval(tmp_path):

@@ -15,7 +15,6 @@ import {
   ChevronDown,
   Download,
   Image as ImageIcon,
-  Compass,
 } from "lucide-react";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { Button } from "@/components/ui/button";
@@ -29,12 +28,16 @@ import {
 } from "@/components/ui/dialog";
 import { api } from "@/services/api";
 import { cn } from "@/lib/utils";
+import { sanitizeHtml } from "@/lib/math";
 import type { RunDetail } from "@/types/workbench";
-import { SurveyV2Modal } from "./SurveyV2Modal";
 
 export const ResearchView: React.FC = () => {
   const {
     activeRunId,
+    setActiveRunId,
+    refreshRuns,
+    setIsNewTaskOpen,
+    openNoteStudio,
     activeRunDetail,
     setActiveRunDetail,
     setIsFollowUpOpen,
@@ -53,7 +56,11 @@ export const ResearchView: React.FC = () => {
   const [exporting, setExporting] = useState<string>("");
   const [exportError, setExportError] = useState<string>("");
   const [runSteps, setRunSteps] = useState<any[]>([]);
-  const [isSurveyV2Open, setIsSurveyV2Open] = useState(false);
+  const [citation, setCitation] = useState<{
+    id: string;
+    data?: Awaited<ReturnType<typeof api.getEvidence>>;
+    error?: string;
+  } | null>(null);
 
   const loadMoreEvidence = async () => {
     if (!activeRunId || loadingMoreEvidence || evidenceList.length >= allEvidenceIds.length) return;
@@ -118,8 +125,10 @@ export const ResearchView: React.FC = () => {
   };
 
   const fetchRunData = async (runId: string) => {
+    const isCurrent = () => useWorkbenchStore.getState().activeRunId === runId;
     try {
       const detail = await api.getRunDetail(runId);
+      if (!isCurrent()) return;
       setActiveRunDetail(detail);
 
       // 1. Fetch delivery artifact content (check artifact_ids and artifact_refs)
@@ -127,6 +136,7 @@ export const ResearchView: React.FC = () => {
       if (artifactIds.length > 0) {
         try {
           const res = await api.getArtifactContent(runId, artifactIds[0]);
+          if (!isCurrent()) return;
           let content = typeof res === "string" ? res : res.content;
           if (res.artifact?.media_type?.includes("json") && typeof content === "string") {
             try {
@@ -136,6 +146,7 @@ export const ResearchView: React.FC = () => {
           }
           setReportText(content || "");
         } catch (err) {
+          if (!isCurrent()) return;
           console.error("Failed to load artifact content:", err);
           setReportText(detail.report_content || "");
         }
@@ -152,6 +163,7 @@ export const ResearchView: React.FC = () => {
           const evs = await Promise.all(
             evidenceIds.slice(0, 30).map((id) => api.getEvidence(id, runId).catch(() => null))
           );
+          if (!isCurrent()) return;
           setEvidenceList(evs.filter(Boolean));
         } catch (err) {
           console.error("Failed to load evidence items:", err);
@@ -167,6 +179,7 @@ export const ResearchView: React.FC = () => {
       // 3. Fetch execution trajectory steps
       try {
         const stepsRes = await api.getRunSteps(runId);
+        if (!isCurrent()) return;
         if (stepsRes && Array.isArray(stepsRes.items)) {
           setRunSteps(stepsRes.items);
         } else if (Array.isArray(stepsRes)) {
@@ -183,18 +196,24 @@ export const ResearchView: React.FC = () => {
   useEffect(() => {
     if (!activeRunId) return;
     setLoading(true);
+    setActiveRunDetail(null);
+    setCitation(null);
     setReportText("");
     setEvidenceList([]);
     setAllEvidenceIds([]);
     setTotalEvidenceCount(0);
     setRunSteps([]);
 
-    fetchRunData(activeRunId).finally(() => setLoading(false));
+    fetchRunData(activeRunId).finally(() => {
+      if (useWorkbenchStore.getState().activeRunId === activeRunId) setLoading(false);
+    });
 
     // Live event subscription via SSE
     const unsubscribe = api.subscribeRunEvents(activeRunId, {
       onEvent: () => {
-        api.getRunDetail(activeRunId).then((d) => setActiveRunDetail(d)).catch(() => {});
+        api.getRunDetail(activeRunId).then((d) => {
+          if (useWorkbenchStore.getState().activeRunId === activeRunId) setActiveRunDetail(d);
+        }).catch(() => {});
       },
       onTerminal: () => {
         fetchRunData(activeRunId);
@@ -367,10 +386,22 @@ export const ResearchView: React.FC = () => {
     for (const token of mathTokens) {
       html = html.split(token.id).join(token.html);
     }
-    return html;
+    return sanitizeHtml(html);
   }, [reportText]);
 
   const handleReportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const link = (e.target as HTMLElement).closest<HTMLAnchorElement>('a[href^="#evidence-"]');
+    if (link && activeRunId) {
+      e.preventDefault();
+      const id = (link.getAttribute("href") || "").slice("#evidence-".length);
+      const cached = evidenceList.find((item) => item.evidence_id === id);
+      setCitation({ id, data: cached });
+      if (!cached) api.getEvidence(id, activeRunId).then(
+        (data) => setCitation((current) => current?.id === id ? { id, data } : current),
+        () => setCitation((current) => current?.id === id ? { id, error: "无法读取此证据。" } : current),
+      );
+      return;
+    }
     const target = (e.target as HTMLElement).closest(".citation-badge");
     if (target) {
       const citeNum = target.getAttribute("data-cite");
@@ -405,8 +436,10 @@ export const ResearchView: React.FC = () => {
     if (!activeRunId || actionLoading) return;
     setActionLoading(true);
     try {
-      await api.rerunRun(activeRunId);
-      await fetchRunData(activeRunId);
+      const result = await api.rerunRun(activeRunId);
+      setActiveRunId(result.run_id);
+      window.location.hash = `#/research/${result.run_id}`;
+      void refreshRuns();
     } catch (e: any) {
       alert(`重试失败: ${e.message}`);
     } finally {
@@ -444,15 +477,8 @@ export const ResearchView: React.FC = () => {
   if (!activeRunId) {
     return (
       <div className="flex flex-col h-full items-center justify-center p-8 text-center text-muted-foreground text-sm space-y-4">
-        <div>请从左侧列表选择一项研究，或点击“新建研究”启动新的学术探索。</div>
-        <Button
-          onClick={() => setIsSurveyV2Open(true)}
-          className="gap-2 text-xs bg-emerald-800 hover:bg-emerald-900 text-white font-serif-academic cursor-pointer"
-        >
-          <Compass className="h-4 w-4" />
-          <span>长程学术综述与假设树规划 (Deep Research V2)</span>
-        </Button>
-        <SurveyV2Modal open={isSurveyV2Open} onOpenChange={setIsSurveyV2Open} />
+        <div>尚未选择研究任务</div>
+        <Button size="sm" onClick={() => setIsNewTaskOpen(true)}>新建研究</Button>
       </div>
     );
   }
@@ -461,8 +487,10 @@ export const ResearchView: React.FC = () => {
   const limitations = delivery?.limitations || [];
   const recoveryActions = delivery?.recovery_actions || [];
   const steps = runSteps.length > 0 ? runSteps : (activeRunDetail?.steps || []);
-  const currentStatus = activeRunDetail?.state || activeRunDetail?.status || (loading ? "loading" : "unknown");
+  const currentStatus = delivery?.disposition === "no_answer" ? "no_answer" : activeRunDetail?.state || activeRunDetail?.status || (loading ? "loading" : "unknown");
   const runQuery = activeRunDetail?.query || activeRunDetail?.task_input?.query || activeRunDetail?.task_input?.objective || activeRunDetail?.research_context?.query || activeRunId;
+  const legacySurvey = activeRunDetail?.workflow_version === "long-horizon-survey-v2";
+  const scopedDocumentCount = activeRunDetail?.research_context?.document_ids?.length ?? 0;
 
   const reportCharCount = reportText.length;
   const reportWordCount = (reportText.match(/[\u4e00-\u9fff]|[a-zA-Z0-9_-]+/g) || []).length;
@@ -475,7 +503,7 @@ export const ResearchView: React.FC = () => {
           <span
             className={cn(
               "px-2.5 py-0.5 rounded-full text-[11px] font-mono font-medium tracking-wide uppercase",
-              currentStatus === "complete"
+              currentStatus === "complete" && !legacySurvey
                 ? "bg-emerald-800 text-emerald-100 dark:bg-emerald-900 dark:text-emerald-200"
                 : currentStatus === "partial"
                 ? "bg-amber-800 text-amber-100"
@@ -484,23 +512,15 @@ export const ResearchView: React.FC = () => {
                 : "bg-muted text-muted-foreground"
             )}
           >
-            {currentStatus}
+            {legacySurvey ? "历史 · 未核验" : currentStatus === "no_answer" ? "证据不足" : currentStatus}
           </span>
           <h2 className="text-sm font-serif-academic font-semibold text-foreground truncate max-w-xl">
             {runQuery}
           </h2>
+          {scopedDocumentCount > 0 && <span className="shrink-0 text-xs text-muted-foreground">限 {scopedDocumentCount} 份资料</span>}
         </div>
 
         <div className="flex items-center space-x-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setIsSurveyV2Open(true)}
-            className="gap-1.5 text-xs text-emerald-800 dark:text-emerald-400 border-emerald-800/40 hover:bg-emerald-800/10 font-serif-academic cursor-pointer"
-          >
-            <Compass className="h-3.5 w-3.5" />
-            <span>长程综述 V2</span>
-          </Button>
           {(currentStatus === "working" || currentStatus === "pending" || currentStatus === "running") && (
             <Button
               variant="outline"
@@ -512,7 +532,7 @@ export const ResearchView: React.FC = () => {
               <span>取消任务</span>
             </Button>
           )}
-          <Button
+          {!legacySurvey && <Button
             variant="outline"
             size="sm"
             onClick={() => setIsFollowUpOpen(true)}
@@ -520,8 +540,8 @@ export const ResearchView: React.FC = () => {
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
             <span>跟进追问</span>
-          </Button>
-          <Button
+          </Button>}
+          {!legacySurvey && <Button
             variant="ghost"
             size="sm"
             disabled={actionLoading}
@@ -531,7 +551,7 @@ export const ResearchView: React.FC = () => {
           >
             <RotateCcw className="h-3.5 w-3.5" />
             <span>重新研究</span>
-          </Button>
+          </Button>}
         </div>
       </div>
 
@@ -540,6 +560,7 @@ export const ResearchView: React.FC = () => {
         {/* Middle: Golden Reading Canvas (840px max width) */}
         <div className="flex-1 overflow-y-auto px-6 py-8 flex justify-center bg-background">
           <article className="w-full max-w-[840px] space-y-6">
+            {legacySurvey && <p role="status" className="rounded-md border border-amber-500/40 p-4 text-sm">旧版长程综述仅供存档，来源及结论未经核验。</p>}
             {currentStatus === "needs_attention" && (
               <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs sm:text-sm shadow-xs">
                 <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
@@ -1008,6 +1029,31 @@ export const ResearchView: React.FC = () => {
         </aside>
       </div>
 
+      {citation && (
+        <Dialog open={true} onOpenChange={(open) => { if (!open) setCitation(null); }}>
+          <DialogContent aria-describedby={undefined} className="max-w-xl max-h-[85dvh] overflow-auto">
+            <DialogHeader><DialogTitle>原文证据</DialogTitle></DialogHeader>
+            {citation.error ? <p role="status">{citation.error}</p> : !citation.data ? <p role="status">正在读取证据…</p> : (() => {
+              const { locator, quote, source_snapshot_id, asset_id } = citation.data;
+              const documentId = typeof locator.document_id === "string"
+                ? locator.document_id
+                : source_snapshot_id?.startsWith("document-sha256-") ? source_snapshot_id : null;
+              const page = typeof locator.page === "number" ? locator.page : undefined;
+              const segmentId = typeof locator.segment_id === "string" ? locator.segment_id : undefined;
+              return <>
+                <div className="break-words text-sm text-muted-foreground">{page ? `第 ${page} 页` : locator.heading || "原文摘录"}</div>
+                {asset_id && <img src={`/api/v1/library/assets/${encodeURIComponent(asset_id)}/content`} alt={quote || "证据图表"} className="max-h-[40dvh] max-w-full object-contain" />}
+                <blockquote className="whitespace-pre-wrap break-words border-l-2 border-primary/50 pl-3 text-sm">{quote}</blockquote>
+                {documentId && <Button size="sm" variant="outline" className="justify-self-start" onClick={() => {
+                  setCitation(null);
+                  openNoteStudio(documentId, { tab: "source", page, segmentId });
+                }}>打开原文</Button>}
+              </>;
+            })()}
+          </DialogContent>
+        </Dialog>
+      )}
+
       {previewImage && (
         <Dialog open={!!previewImage} onOpenChange={(open) => !open && setPreviewImage(null)}>
           <DialogContent className="max-w-4xl max-h-[90vh] p-4 bg-background flex flex-col">
@@ -1027,11 +1073,6 @@ export const ResearchView: React.FC = () => {
         </Dialog>
       )}
 
-      <SurveyV2Modal
-        open={isSurveyV2Open}
-        onOpenChange={setIsSurveyV2Open}
-        initialQuery={runQuery !== activeRunId ? runQuery : ""}
-      />
     </div>
   );
 };

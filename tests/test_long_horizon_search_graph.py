@@ -163,9 +163,6 @@ def test_search_graph_crawler_allow_network_false() -> None:
         )
         probes = (ResearchProbe("p-1", "Offline probe", "Local Intent", "metric"),)
         collected = await crawler.explore_probes(probes)
-        assert len(collected) > 0
-        for s in collected:
-            assert s.source_channel == "offline_local"
-            assert s.url.startswith("offline://")
+        assert collected == []
 
     asyncio.run(run_test())

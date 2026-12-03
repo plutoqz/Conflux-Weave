@@ -136,7 +136,7 @@ def test_managed_submission_reserves_plan_and_coverage_audit_calls(tmp_path):
     )
 
     budget = repository.get_budget_status(submission.run_id)
-    assert budget.limit.tool_calls == 14
+    assert budget.limit.tool_calls == 20
     assert budget.limit.retrieval_rounds == 2
 
 
@@ -216,6 +216,7 @@ def test_no_answer_is_published_as_successful_delivery(tmp_path):
     assert delivery.disposition is DeliveryDisposition.NO_ANSWER
     assert delivery.evidence_refs == ()
     assert "No fixture evidence" in delivery.limitations[0]
+    assert WorkbenchQueryService(repository).list_runs().items[0].delivery_disposition == "no_answer"
     assert repository.get_errors(submission.run_id) == ()
 
 

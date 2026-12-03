@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
 import pytest
+from starlette.testclient import TestClient
 
 from conflux_weave.core import DeliveryDisposition
 from conflux_weave.evidence import Citation, Claim, EvidenceRef
 from conflux_weave.hybrid_retrieval import HybridRetrievalPipeline
+from conflux_weave.harness.orchestration import DurableResearchRuntimeAdapter
 from conflux_weave.indexing import LanceDBDenseIndex
 from conflux_weave.managed_research import ManagedVerifiedResearchWorkflow
 from conflux_weave.provider import OpenAICompatibleChatAdapter, OpenAICompatibleEmbeddingAdapter, OpenAICompatibleRerankerAdapter, ProviderConfig, ProviderHttpResponse
@@ -15,7 +17,8 @@ from conflux_weave.research_agents import (
     _parse_verifier_assessments,
 )
 from conflux_weave.retrieval import RetrievalDocument
-from conflux_weave.runtime import LocalArtifactStore
+from conflux_weave.runtime import DurableResearchRuntime, LocalArtifactStore, SQLiteRuntimeRepository, VerifiedWorkflowExecutorAdapter
+from conflux_weave.server import create_app
 
 
 FAILURE_FIXTURE = Path("tests/fixtures/s16c_contract_failures.json")
@@ -135,6 +138,53 @@ def test_verifier_ignores_only_extraneous_unknown_evidence_ids(tmp_path):
             "ignored_unknown_evidence_ids": ["evidence-0014"],
         }
     ]
+
+
+def test_accepted_rates_must_match_the_cited_value_and_unit(tmp_path):
+    statements = (
+        "The success rate is 87.9%.",
+        "The success rate is 96.2%.",
+        "The success rate improved by 17.8%.",
+        "The success rate improved by 17.8 percentage points.",
+    )
+    claims = tuple(
+        Claim(f"claim-{i}", text, "finding", "primary", "fixture")
+        for i, text in enumerate(statements)
+    )
+    evidence = (
+        EvidenceRef("retained", "source-a", {"page": 1}, "Success reached 87.9% after a gain of 17.8 percentage points.", "fixture"),
+        EvidenceRef("other", "source-b", {"page": 1}, "Identifier preservation reached 96.2%.", "fixture"),
+    )
+    raw = {"assessments": [
+        {"claim_id": claim.claim_id, "evidence_ids": ["retained"], "relation": "supports", "verdict": "accepted", "rationale": "Direct support."}
+        for claim in claims
+    ]}
+    result, _ = _parse_verifier_assessments(
+        json.dumps(raw), claims, evidence, "assessment-response", LocalArtifactStore(tmp_path), "verify",
+    )
+    assert [item.verdict.value for item in result] == ["accepted", "uncertain", "uncertain", "accepted"]
+
+
+def test_unsupported_claim_can_be_rejected_without_citing_a_passage(tmp_path):
+    claim = Claim("claim-0001", "An unmeasured comparison.", "finding", "primary", "fixture")
+    response = {"assessments": [{
+        "claim_id": claim.claim_id,
+        "evidence_ids": [],
+        "relation": "insufficient",
+        "verdict": "rejected",
+        "rationale": "The sources do not compare the two systems.",
+    }]}
+    result, _ = _parse_verifier_assessments(
+        json.dumps(response), (claim,), (), "assessment-response", LocalArtifactStore(tmp_path), "verify",
+    )
+    assert result[0].verdict.value == "rejected"
+    assert result[0].evidence_ids == ()
+
+    response["assessments"][0].update(relation="supports", verdict="accepted")
+    with pytest.raises(ValueError, match="no known Evidence ID"):
+        _parse_verifier_assessments(
+            json.dumps(response), (claim,), (), "assessment-response", LocalArtifactStore(tmp_path), "verify",
+        )
 
 
 def test_verifier_fails_closed_when_no_known_evidence_remains(tmp_path):
@@ -323,23 +373,35 @@ def test_manager_plans_and_aggregates_verified_subruns(tmp_path):
             {"coverage_id": "coverage-evaluation", "status": "covered", "claim_ids": ["sq2-claim-0001"], "rationale": "The evaluation Claim addresses this requirement."},
         ]}, "coverage"),
     ]))
-    result = ManagedVerifiedResearchWorkflow(store, VerifiedResearchWorkflow(store, retrieval, worker_chat), manager_chat).execute(
-        "Compare methods and evaluation",
-        max_subquestions=2,
-        document_ids=("paper-a", "paper-b"),
+    verified = VerifiedResearchWorkflow(store, retrieval, worker_chat)
+    managed = ManagedVerifiedResearchWorkflow(store, verified, manager_chat)
+    repository = SQLiteRuntimeRepository(tmp_path / "runtime.sqlite3", store)
+    runtime = DurableResearchRuntime(repository, store, VerifiedWorkflowExecutorAdapter(store, verified, managed))
+    client = TestClient(create_app(repository, DurableResearchRuntimeAdapter(runtime), enable_worker=False))
+    submission = client.post(
+        "/api/v1/tasks/verified-research",
+        json={"objective": "Compare methods and evaluation", "mode": "managed", "max_subquestions": 2, "document_ids": ["paper-a", "paper-b"]},
     )
-    assert len(result.subruns) == 2
-    assert result.claim_count == 2
-    assert result.disposition is DeliveryDisposition.COMPLETE
-    assert all(item.status == "covered" for item in result.coverage_assessments)
+    assert submission.status_code == 200, submission.text
+    run_id = submission.json()["run_id"]
+    assert worker_chat.transport.requests == []
+    assert runtime.work_once().step_kind == "execute_research"
+    assert runtime.work_once().step_kind == "publish_delivery"
+    delivery = repository.get_delivery(run_id)
+    assert delivery.disposition is DeliveryDisposition.COMPLETE
     assert len(worker_chat.transport.requests) == 4
-    report = store.path_for_digest(result.report_artifact_id.removeprefix("artifact-sha256-")).read_text(encoding="utf-8")
-    assert "Subquestion 1" in report and "Subquestion 2" in report
-    manifest = json.loads(
-        store.path_for_digest(
-            result.manifest_artifact_id.removeprefix("artifact-sha256-")
-        ).read_text(encoding="utf-8")
-    )
+    report = store.read_bytes_by_id(delivery.artifact_refs[0]).decode()
+    assert "第 1 章" in report and "第 2 章" in report
+    assert "Method A reduces context. [证据 1](#evidence-sq1-evidence-0001)" in report
+    assert "Evaluation B measures tool success. [证据 2](#evidence-sq2-evidence-0001)" in report
+    assert len(manager_chat.transport.requests) == 2
+    assert delivery.evidence_refs == ("sq1-evidence-0001", "sq2-evidence-0001")
+    for evidence_id in delivery.evidence_refs:
+        response = client.get(f"/api/v1/evidence/{evidence_id}", params={"run_id": run_id})
+        assert response.status_code == 200, response.text
+        assert response.json()["quote"]
+    manifest = json.loads(store.read_bytes_by_id(delivery.artifact_refs[1]))
+    assert all(item["status"] == "covered" for item in manifest["coverage_assessments"])
     assert manifest["coverage_assessment_artifact"]
     assert manifest["document_ids"] == ["paper-a", "paper-b"]
     assert manifest["coverage_request_artifact"]
@@ -526,7 +588,8 @@ def test_manager_aggregates_empty_subruns_as_no_answer(tmp_path):
     report = store.path_for_digest(
         result.report_artifact_id.removeprefix("artifact-sha256-")
     ).read_text(encoding="utf-8")
-    assert report.count("No evidence-supported answer") == 2
+    assert report.count("未找到足以支持本章结论的证据") == 2
+    assert "[证据 " not in report
 
 
 def _verified_chat(tmp_path, payloads):

@@ -197,7 +197,7 @@ class VerifiedResearchTaskRequest(_ApiModel):
     objective: str = Field(min_length=1, max_length=4_000)
     mode: Literal["single", "managed"] = "single"
     max_subquestions: int = Field(default=4, ge=2, le=6)
-    document_ids: tuple[str, ...] | None = None
+    document_ids: tuple[str, ...] | None = Field(default=None, min_length=1)
 
 
 class DeepResearchTaskRequest(_ApiModel):
@@ -269,6 +269,7 @@ class ResearchRunContextResponse(_ApiModel):
     mode: Literal["discovery", "single", "managed", "fixture", "deep"]
     corpus_scope: str
     max_subquestions: int | None = Field(default=None, ge=2, le=6)
+    document_ids: tuple[str, ...] = ()
     parent_run_id: str | None = None
     follow_up_question: str | None = None
 
@@ -291,6 +292,8 @@ class ApiErrorResponse(_ApiModel):
 
 class RunSummaryResponse(_ApiModel):
     run_id: str
+    workflow_version: str | None = None
+    delivery_disposition: Literal["complete", "partial", "no_answer"] | None = None
     task_id: str
     task_family: str
     query: str
@@ -412,6 +415,8 @@ class ProjectTreeResponse(_ApiModel):
 
 
 class ProjectFileContentResponse(_ApiModel):
+    model_config = ConfigDict(str_strip_whitespace=False)
+
     project_id: str
     path: str
     content: str
@@ -1387,6 +1392,7 @@ class MultimodalRetrievalResultResponse(_ApiModel):
     text_hits_count: int
     image_hits_count: int
     fusion_strategy: str = "reciprocal_rank_fusion"
+    dense_unavailable_reason: str | None = None
     fused_hits: tuple[MultimodalFusionHitResponse, ...] = ()
 
 
@@ -1400,6 +1406,7 @@ class ReadinessCheckResponse(_ApiModel):
 class ReadinessResponse(_ApiModel):
     status: Literal["ready", "not_ready"]
     checks: tuple[ReadinessCheckResponse, ...]
+    model_services: dict[str, dict[str, str | None]] | None = None
 
 
 class ProviderConfigResponse(_ApiModel):
@@ -1729,7 +1736,8 @@ class WorkbenchQueryService:
             for step in steps
         )
         return RunDetailResponse(
-            **summary.model_dump(),
+            **summary.model_dump(exclude={"delivery_disposition"}),
+            delivery_disposition=delivery.disposition if delivery is not None else None,
             progress=ProgressResponse(
                 completed_steps=sum(step.status in complete_statuses for step in steps),
                 total_steps=len(steps),
@@ -1839,7 +1847,7 @@ class WorkbenchQueryService:
             )
         return first
 
-    def readiness(self, *, provider_configured: bool) -> ReadinessResponse:
+    def readiness(self, *, provider_configured: bool, provider_verified: bool = False) -> ReadinessResponse:
         try:
             database_ready = bool(self.repository.migration_records())
         except Exception:
@@ -1866,10 +1874,10 @@ class WorkbenchQueryService:
             ),
             _readiness_check(
                 "provider",
-                provider_configured,
-                "模型 Provider 配置已提供。",
-                "模型 Provider 配置不完整。",
-                "设置 Provider URL、API Key 和模型名称后重试。",
+                provider_configured and provider_verified,
+                "生成和向量服务最近均已连通。",
+                "模型服务未通过连通性检查。" if provider_configured else "模型服务配置不完整。",
+                "在设置中测试当前生效的生成和向量服务。",
             ),
         )
         return ReadinessResponse(
@@ -1929,6 +1937,8 @@ def _summary(
         status_messages = _STATE_MESSAGES
     return RunSummaryResponse(
         run_id=record.run.run_id,
+        workflow_version=record.run.workflow_version,
+        delivery_disposition=record.delivery_disposition,
         task_id=record.run.task_id,
         task_family=record.task_kind,
         query=query if isinstance(query, str) else "",
@@ -1991,6 +2001,7 @@ def _research_context(task_kind: str, task_input: dict[str, Any]) -> ResearchRun
         mode=mode,
         corpus_scope=corpus_scope,
         max_subquestions=(max_subquestions if isinstance(max_subquestions, int) else None),
+        document_ids=tuple(task_input.get("document_ids") or ()),
         parent_run_id=(task_input.get("parent_run_id") if isinstance(task_input.get("parent_run_id"), str) else None),
         follow_up_question=(task_input.get("follow_up_question") if isinstance(task_input.get("follow_up_question"), str) else None),
     )

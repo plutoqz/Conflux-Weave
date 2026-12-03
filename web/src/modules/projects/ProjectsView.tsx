@@ -70,7 +70,7 @@ import type {
   CodingRevertResult,
   ProjectMessage,
 } from "@/types/workbench";
-import { ProjectTutorV2Panel } from "./ProjectTutorV2Panel";
+import { ProjectSourceGuidePanel } from "./ProjectSourceGuidePanel";
 
 function getLanguageFromPath(filePath: string): string {
   const ext = filePath.split(".").pop()?.toLowerCase() || "";
@@ -224,7 +224,7 @@ const FileTreeNode: React.FC<FileTreeNodeProps> = ({
 
 export type WorkspaceTabType =
   | "code"
-  | "tutor_v2"
+  | "source-guide"
   | "audit"
   | "learning"
   | "walkthrough"
@@ -248,6 +248,9 @@ export const ProjectsView: React.FC = () => {
   const [tree, setTree] = useState<any[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>("");
   const [fileContent, setFileContent] = useState<string>("");
+  const [sourceLine, setSourceLine] = useState<number | null>(null);
+  const fileRequest = useRef(0);
+  const codeGutter = useRef<HTMLDivElement>(null);
   const [diff, setDiff] = useState<string>("");
   const [semanticDiff, setSemanticDiff] = useState<any>(null);
   const [diffLoading, setDiffLoading] = useState<boolean>(false);
@@ -453,18 +456,34 @@ export const ProjectsView: React.FC = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [copilotMessages, copilotLoading]);
 
-  const handleSelectFile = async (filePath: string) => {
+  const handleSelectFile = async (filePath: string, line?: number) => {
+    const request = ++fileRequest.current;
     setSelectedFile(filePath);
     setWorkspaceTab("code");
     setViewMode("code");
     setCopiedFile(false);
+    setSourceLine(null);
+    setFileContent("");
     try {
       const res = await api.getProjectFile(selectedProjectId, filePath);
+      if (request !== fileRequest.current) return;
       setFileContent(res.content || "");
+      setSourceLine(line ?? null);
     } catch {
-      setFileContent("// 无法读取该文件内容或文件为空");
+      if (request === fileRequest.current) setFileContent("// 无法读取该文件内容或文件为空");
     }
   };
+
+  useEffect(() => {
+    fileRequest.current++;
+    setSourceLine(null);
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    if (sourceLine === null || workspaceTab !== "code") return;
+    const number = codeGutter.current?.querySelector(`[data-source-line="${sourceLine}"]`);
+    number?.scrollIntoView({ block: "center", inline: "nearest" });
+  }, [sourceLine, fileContent, workspaceTab]);
 
   const handleCopyFile = () => {
     if (fileContent) {
@@ -774,29 +793,6 @@ export const ProjectsView: React.FC = () => {
     const qLower = q.toLowerCase();
 
     try {
-      // 0. Project Tutor V2 explicit intent
-      if (
-        qLower === "/tutor" ||
-        qLower === "/dissect" ||
-        qLower === "架构导师" ||
-        qLower === "项目导师" ||
-        qLower === "tutor" ||
-        qLower === "体检v2"
-      ) {
-        setWorkspaceTab("tutor_v2");
-        setCopilotMessages((prev) => [
-          ...prev,
-          {
-            id: (Date.now() + 1).toString(),
-            role: "assistant",
-            content: `已为您展开【架构导师与 7 维 AI 体检 (Project Tutor V2)】！\n\n系统正通过 AST 逆向解析工程拓扑、设计决策与依赖机理，并执行针对未实现桩基、资源泄漏与异步风险的 7 维度专项体检。`,
-            timestamp: new Date().toLocaleTimeString(),
-            targetTab: "tutor_v2",
-          },
-        ]);
-        return;
-      }
-
       // 1. Audit explicit intent
       if (
         qLower === "/audit" ||
@@ -1131,7 +1127,7 @@ export const ProjectsView: React.FC = () => {
             <div className="flex items-center space-x-1.5 shrink-0">
               {([
                 { id: "code", label: "📄 代码浏览", badge: undefined },
-                { id: "tutor_v2", label: "🎓 架构导师与 AI 体检 (V2)", badge: undefined },
+                { id: "source-guide", label: "源码导读", badge: undefined },
                 { id: "audit", label: "🛡️ 架构体检报告", badge: auditData?.findings?.length },
                 { id: "learning", label: "📖 导学剖析全景", badge: learningData?.progressive_reading_roadmap?.length },
                 { id: "walkthrough", label: "📐 架构组件走查", badge: walkthroughData?.components?.length },
@@ -1337,9 +1333,9 @@ export const ProjectsView: React.FC = () => {
                         />
                       ) : (
                         <div className="flex min-w-full font-mono text-xs leading-5">
-                          <div className="select-none py-3 px-3 text-right code-viewer-gutter border-r shrink-0 font-mono text-[11px] leading-5">
+                          <div ref={codeGutter} className="select-none py-3 px-3 text-right code-viewer-gutter border-r shrink-0 font-mono text-[11px] leading-5">
                             {fileContent.split("\n").map((_, i) => (
-                              <div key={i} className="h-5 leading-5">{i + 1}</div>
+                              <div key={i} data-source-line={i + 1} aria-current={sourceLine === i + 1 ? "location" : undefined} className={cn("h-5 leading-5", sourceLine === i + 1 && "bg-primary/20 font-bold text-primary")}>{i + 1}</div>
                             ))}
                           </div>
                           <pre
@@ -1364,18 +1360,8 @@ export const ProjectsView: React.FC = () => {
               </div>
             )}
 
-            {/* VIEW: Project Tutor V2 & AI Hygiene Auditor */}
-            {workspaceTab === "tutor_v2" && (
-              <ProjectTutorV2Panel
-                projectId={selectedProjectId}
-                projectName={selectedProj?.name || "项目"}
-                projectPath={selectedProj?.root_path || "."}
-                onSelectFile={(filePath) => handleSelectFile(filePath)}
-                onApplyPatch={(patchDiff) => {
-                  setDiff(patchDiff);
-                  setWorkspaceTab("patch");
-                }}
-              />
+            {workspaceTab === "source-guide" && (
+              <ProjectSourceGuidePanel key={selectedProjectId} projectId={selectedProjectId} onOpenLocation={(location) => void handleSelectFile(location.path, location.line)} />
             )}
 
             {/* VIEW 2: Audit Report (架构体检报告) */}

@@ -36,21 +36,15 @@ def test_survey_plan_outline_and_execute_endpoints(tmp_path: Path):
     assert data_outline["total_probes_count"] >= 15
     assert data_outline["target_word_count_range"] == [8000, 15000]
 
-    # 2. Test execute endpoint (with fast fallback crawler)
+    # Drafting an outline must not turn missing evidence into a delivery.
     resp_exec = client.post(
         "/api/v1/research/survey/execute",
         json={
             "objective": "端侧模型轻量化微调机制综述",
             "max_sources": 10,
+            "allow_network": False,
         },
     )
-    assert resp_exec.status_code == 200, resp_exec.text
-    data_exec = resp_exec.json()
-    assert data_exec["objective"] == "端侧模型轻量化微调机制综述"
-    assert len(data_exec["sections"]) >= 5
-    assert data_exec["total_word_count"] > 2000
-    assert len(data_exec["executive_summary"]) >= 3
-    assert "timeline" in data_exec["evolution_timeline_mermaid"]
-    assert "| 技术流派" in data_exec["comparison_matrix_markdown"]
-    assert len(data_exec["full_markdown"]) > 2000
-    assert "## 核心执行要点" in data_exec["full_markdown"]
+    assert resp_exec.status_code == 409, resp_exec.text
+    assert resp_exec.json()["code"] == "survey_unavailable"
+    assert client.get("/api/v1/runs").json()["items"] == []

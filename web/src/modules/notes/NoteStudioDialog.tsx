@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   Dialog,
   DialogContent,
+  DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,7 +42,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
   open,
   onOpenChange,
 }) => {
-  const { addBackgroundTask, updateBackgroundTask, activeNoteOptions } = useWorkbenchStore();
+  const { addBackgroundTask, updateBackgroundTask, activeNoteOptions, backgroundTasks } = useWorkbenchStore();
   const [note, setNote] = useState<DocumentNote | null>(null);
   const [activeTab, setActiveTab] = useState<"html" | "md" | "source">("html");
   const [patchPrompt, setPatchPrompt] = useState("");
@@ -56,6 +57,8 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
   const [exporting, setExporting] = useState<string>("");
   // A2 研读联动：原文分段与选择引用锚点
   const [segments, setSegments] = useState<SegmentRow[]>([]);
+  const [sourceTitle, setSourceTitle] = useState("");
+  const [sourceState, setSourceState] = useState<"loading" | "ready" | "failed">("loading");
   const [anchor, setAnchor] = useState<QuoteAnchor | null>(null);
   const [anchorNote, setAnchorNote] = useState<string | null>(null);
   const readerRef = useRef<HTMLDivElement | null>(null);
@@ -72,22 +75,24 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
     }
   };
 
-  const loadNote = async (forceReanalyze = false) => {
-    if (!documentId) return;
-    setLoading(true);
+  const taskId = `task-reading-${documentId}`;
+  const generating = backgroundTasks.some((task) => task.id === taskId && task.status === "running");
+  const generateNote = async () => {
+    if (!documentId || generating || !segments.length) return;
+    setActiveTab("html");
     setError(null);
     setConflictMsg(null);
     setSavedResearchRunId(null);
     setAnchor(null);
     setAnchorNote(null);
 
-    // A2：加载原文分段（页码定位），供阅读窗格与选择引用使用
-    api.getDocumentSegments(documentId).then((res) => setSegments(res.segments || [])).catch(() => setSegments([]));
-
-    const taskId = `task-reading-${documentId}`;
+    const isCurrent = () => {
+      const state = useWorkbenchStore.getState();
+      return state.isNoteStudioOpen && state.activeNoteDocId === documentId;
+    };
     addBackgroundTask({
       id: taskId,
-      title: forceReanalyze ? `重新研读: ${documentId}` : `研读分析: ${documentId}`,
+      title: `研读笔记：${sourceTitle || documentId}`,
       type: "reading",
       status: "running",
       startTime: Date.now(),
@@ -95,62 +100,68 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
     });
 
     try {
-      let resNote: DocumentNote | null = null;
-      if (!forceReanalyze) {
-        try {
-          resNote = await api.getLatestDocumentNote(documentId);
-        } catch {
-          resNote = null;
-        }
-      }
-      if (!resNote) {
-        resNote = await api.analyzeDocument(documentId);
-      }
-      setNote(resNote);
+      const resNote = await api.analyzeDocument(documentId, { title: sourceTitle || undefined });
+      if (isCurrent()) setNote(resNote);
       updateBackgroundTask(taskId, {
         status: "succeeded",
-        message: `研读完成：《${resNote.title}》`,
+        message: `${resNote.metadata?.is_offline_fallback ? "原文摘录已保存" : "研读笔记已生成"}：《${resNote.title}》`,
       });
       if (resNote.note_id) {
         try {
           const revRes = await api.getDocumentNoteRevisions(resNote.note_id);
-          setRevisions(revRes.revisions || []);
+          if (isCurrent()) setRevisions(revRes.revisions || []);
         } catch {
           // ignore
         }
       }
     } catch (err: any) {
-      console.error("Failed to analyze or load document note:", err);
-      setError(err.message || "文档研读失败，请检查文件是否存在全文。");
+      if (isCurrent()) setError(err.message || "无法生成研读笔记。");
       updateBackgroundTask(taskId, {
         status: "failed",
         message: err.message || "研读失败",
       });
-    } finally {
-      setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (!open || !documentId) {
-      setNote(null);
-      setError(null);
-      setConflictMsg(null);
-      setRevisions([]);
-      setSavedResearchRunId(null);
-      setSegments([]);
-      setAnchor(null);
-      setAnchorNote(null);
-      return;
-    }
-    loadNote(false);
+    setNote(null);
+    setError(null);
+    setConflictMsg(null);
+    setRevisions([]);
+    setSavedResearchRunId(null);
+    setSegments([]);
+    setSourceTitle("");
+    setSourceState("loading");
+    setPatchPrompt("");
+    setAnchor(null);
+    setAnchorNote(null);
+    if (!open || !documentId) return;
+    let disposed = false;
+    api.getDocumentSegments(documentId).then(
+      (res) => {
+        if (disposed) return;
+        setSegments(res.segments || []);
+        setSourceTitle(res.metadata?.title || "");
+        setSourceState("ready");
+      },
+      () => { if (!disposed) setSourceState("failed"); },
+    );
+    setLoading(true);
+    api.getLatestDocumentNote(documentId).then(
+      async (found) => {
+        if (disposed) return;
+        setNote(found);
+        const result = await api.getDocumentNoteRevisions(found.note_id).catch(() => null);
+        if (!disposed && result) setRevisions(result.revisions || []);
+      },
+      (err) => { if (!disposed && err?.status !== 404) setError(err?.message || "无法加载笔记。"); },
+    ).finally(() => { if (!disposed) setLoading(false); });
+    return () => { disposed = true; };
   }, [open, documentId]);
 
   useEffect(() => {
-    if (open && activeNoteOptions?.tab) {
-      setActiveTab(activeNoteOptions.tab);
-    }
-  }, [open, activeNoteOptions]);
+    if (open) setActiveTab(activeNoteOptions?.tab || "html");
+  }, [open, documentId, activeNoteOptions]);
 
   useEffect(() => {
     if (!open || activeTab !== "source" || segments.length === 0) return;
@@ -369,18 +380,18 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-6xl w-[94vw] h-[90vh] flex flex-col p-0 gap-0 overflow-hidden bg-background">
+      <DialogContent aria-describedby={undefined} className="max-w-6xl w-[94vw] h-[90dvh] flex flex-col p-0 gap-0 overflow-hidden bg-background">
         {/* Note Studio Header */}
-        <div className="p-4 border-b border-border/70 flex items-center justify-between bg-card/60">
+        <div className="p-4 pr-10 border-b border-border/70 flex flex-wrap items-center gap-3 justify-between bg-card/60">
           <div className="flex items-center space-x-3 min-w-0">
             <div className="h-8 w-8 rounded-lg bg-emerald-900/10 text-emerald-800 dark:text-emerald-300 flex items-center justify-center shrink-0">
               <FileText className="h-4 w-4" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center space-x-2">
-                <h3 className="text-base font-serif-academic font-bold text-foreground truncate max-w-md">
-                  {note?.title || "文档研读笔记"}
-                </h3>
+                <DialogTitle className="text-base break-words">
+                  {sourceTitle || note?.title || "文档研读"}
+                </DialogTitle>
                 {note && (
                   <Badge variant="outline" className="text-xs font-mono border-emerald-800/40 text-emerald-800 dark:text-emerald-300 bg-emerald-800/5 font-semibold">
                     v{note.version}
@@ -408,10 +419,9 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                 const noteElapsed = noteMeta.elapsed_seconds ?? 0;
                 return (
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-foreground/75 font-mono mt-0.5">
-                    <span className="truncate max-w-[200px]" title={documentId || ""}>Doc: {documentId}</span>
                     {note && (
                       <>
-                        <span>·</span>
+                        {noteMeta.is_offline_fallback && <span>原文摘录</span>}
                         <span className="text-foreground/90 font-medium">
                           字数: {noteChars.toLocaleString()} 字 ({noteWords.toLocaleString()} 词)
                         </span>
@@ -436,7 +446,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
           </div>
 
           {/* Revisions & View Mode Tabs */}
-          <div className="flex items-center space-x-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             {revisions.length > 1 && (
               <div className="flex items-center space-x-1 text-xs">
                 <History className="h-3.5 w-3.5 text-muted-foreground" />
@@ -464,7 +474,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                HTML 视图
+                笔记
               </button>
               <button
                 onClick={() => setActiveTab("md")}
@@ -475,7 +485,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                     : "text-muted-foreground hover:text-foreground"
                 )}
               >
-                Markdown 原文
+                Markdown
               </button>
               <button
                 onClick={() => setActiveTab("source")}
@@ -495,13 +505,12 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => loadNote(true)}
-              disabled={loading || patching}
-              title="放弃当前修改，从源文档重新提取生成初始分析笔记"
+              onClick={generateNote}
+              disabled={loading || generating || patching || note !== null || !segments.length}
               className="h-7 px-2 text-xs font-serif-academic gap-1 text-muted-foreground hover:text-foreground"
             >
-              <RotateCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-              <span>重新分析</span>
+              <RotateCw className={cn("h-3.5 w-3.5", generating && "animate-spin")} />
+              <span>{generating ? "正在生成…" : "生成笔记"}</span>
             </Button>
 
             <Button
@@ -555,18 +564,15 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
 
         {/* Note Body */}
         <div className="flex-1 overflow-hidden bg-background relative">
-          {loading ? (
+          {activeTab !== "source" && (loading || generating) ? (
             <div className="flex flex-col items-center justify-center h-full text-center space-y-4 p-6">
               <Loader2 className="h-8 w-8 animate-spin text-emerald-800 dark:text-emerald-400" />
               <div className="space-y-1">
                 <p className="text-base font-serif-academic font-medium text-foreground">
-                  DocumentAgent 正在研读文档...
-                </p>
-                <p className="text-xs sm:text-sm font-serif-academic text-muted-foreground max-w-sm">
-                  正在解析长文档切片、提炼核心概念与推导脉络。研读任务支持全异步执行。
+                  {generating ? "正在生成研读笔记…" : "正在读取笔记…"}
                 </p>
               </div>
-              <div className="pt-2">
+              {generating && <div className="pt-2">
                 <Button
                   variant="outline"
                   size="sm"
@@ -575,9 +581,9 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                 >
                   <span>转入后台运行 (关闭弹窗不中断)</span>
                 </Button>
-              </div>
+              </div>}
             </div>
-          ) : error ? (
+          ) : activeTab !== "source" && error ? (
             <div className="flex flex-col items-center justify-center h-full text-center space-y-3 p-6">
               <AlertCircle className="h-8 w-8 text-rose-500" />
               <div className="space-y-1">
@@ -589,7 +595,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                 </p>
               </div>
             </div>
-          ) : !note ? (
+          ) : activeTab !== "source" && !note ? (
             <div className="flex items-center justify-center h-full text-xs sm:text-sm text-foreground/75 font-serif-academic">
               未找到此文档的研读笔记。
             </div>
@@ -604,8 +610,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
             <div className="w-full h-full flex flex-col">
               <div className="px-4 py-2 border-b border-border/60 bg-muted/30 text-[11px] text-muted-foreground flex items-center justify-between shrink-0">
                 <span>
-                  原文分段阅读（A2 批次一：定位到「页码 + 分段」，非 PDF 版式渲染）
-                  {segments.length === 0 && " · 本文档无可显示分段"}
+                  原文分段
                 </span>
                 {anchor && <span className="font-mono">已捕获引用：{anchor.unanchored ? "无定位（unanchored）" : `第 ${anchor.page ?? "?"} 页 / ${anchor.segment_id?.slice(-10)}`}</span>}
               </div>
@@ -614,10 +619,13 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                 onMouseUp={captureSelectionAnchor}
                 className="flex-1 overflow-auto p-4 space-y-3 select-text"
               >
+                {sourceState === "loading" && <p role="status">正在加载原文…</p>}
+                {sourceState === "failed" && <p role="status">无法加载原文。</p>}
+                {sourceState === "ready" && segments.length === 0 && <p>此资料没有可读正文。</p>}
                 {segmentsByPage.map(([page, rows]) => (
                   <div key={String(page)}>
                     <div className="sticky top-0 z-10 bg-background/95 backdrop-blur px-2 py-1 text-[11px] font-mono font-semibold text-emerald-800 dark:text-emerald-300 border-b border-border/40">
-                      {page === "none" ? "⚠ 未定位分段（原文本携带页码）" : `第 ${page} 页`}
+                      {page === "none" ? "无页码" : `第 ${page} 页`}
                     </div>
                     <div className="space-y-2 mt-2">
                       {rows.map((seg) => (
@@ -625,7 +633,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
                           key={seg.segment_id}
                           data-segment-id={seg.segment_id}
                           data-page={typeof seg.locator?.page === "number" ? seg.locator.page : ""}
-                          className="text-xs sm:text-sm leading-relaxed text-foreground/90 rounded-md p-2 transition cursor-text hover:bg-muted/50"
+                          className="text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground/90 rounded-md p-2 transition cursor-text hover:bg-muted/50"
                         >
                           {seg.text}
                         </p>
@@ -643,7 +651,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
         </div>
 
         {/* Patch Studio Footer */}
-        <div className="p-3 border-t border-border/70 bg-card/60 space-y-2">
+        {note && <div className="p-3 border-t border-border/70 bg-card/60 space-y-2">
           {anchor && (
             <div className="flex items-start gap-2 p-2 rounded-md bg-emerald-500/10 border border-emerald-600/30 text-xs">
               <Quote className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-700 dark:text-emerald-400" />
@@ -697,7 +705,7 @@ export const NoteStudioDialog: React.FC<NoteStudioDialogProps> = ({
             </Button>
           </form>
           </div>
-        </div>
+        </div>}
       </DialogContent>
     </Dialog>
   );

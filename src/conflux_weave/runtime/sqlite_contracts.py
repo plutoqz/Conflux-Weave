@@ -108,6 +108,7 @@ class RunOverviewRecord:
     run: RunRecord
     task_kind: str
     task_input: dict[str, Any]
+    delivery_disposition: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

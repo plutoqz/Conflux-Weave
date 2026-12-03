@@ -289,8 +289,13 @@ class MultimodalRetrievalPipeline:
         self.joint_multimodal_space = joint_multimodal_space
         self.cross_reranker = cross_reranker
         self.score_weighted_rrf = score_weighted_rrf
-        self.documents = text_pipeline.documents
-        self.document_by_id = text_pipeline.document_by_id
+    @property
+    def documents(self):
+        return self.text_pipeline.documents
+
+    @property
+    def document_by_id(self):
+        return self.text_pipeline.document_by_id
 
     def is_multimodal_active(self) -> bool:
         """Return whether multimodal image retrieval is enabled and operational."""
@@ -304,8 +309,8 @@ class MultimodalRetrievalPipeline:
     def _scope_values(self, document_ids: Sequence[str] | None) -> tuple[str, ...]:
         if not document_ids:
             return ()
-        values = {str(item).strip() for item in document_ids if str(item).strip()}
-        for document in self.text_pipeline.resolve_scope(tuple(values)):
+        values = set()
+        for document in self.text_pipeline.resolve_scope(tuple(document_ids)):
             values.add(document.document_id)
             if document.source_snapshot_id:
                 values.add(document.source_snapshot_id)
@@ -325,6 +330,14 @@ class MultimodalRetrievalPipeline:
             f"(document_id IN ({escaped}) OR "
             f"source_snapshot_id IN ({escaped}))"
         )
+
+    def _image_scope_where(self, scope_values: Sequence[str]) -> str | None:
+        clauses = [self._scope_where(scope_values)]
+        inactive = self.text_pipeline.inactive_document_ids()
+        if inactive:
+            excluded = ", ".join(json.dumps(item) for item in sorted(inactive))
+            clauses.append(f"(document_id NOT IN ({excluded}) AND source_snapshot_id NOT IN ({excluded}))")
+        return " AND ".join(clause for clause in clauses if clause) or None
 
     def _image_dimension_conflict(self) -> str | None:
         """Return a degradation reason when the embedder and index dimensions are known and incompatible.
@@ -373,19 +386,13 @@ class MultimodalRetrievalPipeline:
         producer_step_id: str = "step-library-incremental-index",
     ) -> dict[str, Any]:
         """Delegate text document indexing and keep document mapping synchronized."""
-        res = self.text_pipeline.add_documents(
+        return self.text_pipeline.add_documents(
             documents, batch_size=batch_size, producer_step_id=producer_step_id
         )
-        self.documents = self.text_pipeline.documents
-        self.document_by_id = self.text_pipeline.document_by_id
-        return res
 
     def remove_documents(self, document_ids: tuple[str, ...]) -> dict[str, Any]:
         """Delegate text document removal and keep document mapping synchronized."""
-        res = self.text_pipeline.remove_documents(document_ids)
-        self.documents = self.text_pipeline.documents
-        self.document_by_id = self.text_pipeline.document_by_id
-        return res
+        return self.text_pipeline.remove_documents(document_ids)
 
     def search_images_by_text(
         self,
@@ -404,7 +411,9 @@ class MultimodalRetrievalPipeline:
         if not self.is_multimodal_active():
             return ()
         scope_values = self._scope_values(document_ids)
-        scope_where = self._scope_where(scope_values)
+        if document_ids and not scope_values:
+            return ()
+        scope_where = self._image_scope_where(scope_values)
         effective_where = (
             f"({where}) AND ({scope_where})"
             if where and scope_where
@@ -509,8 +518,14 @@ class MultimodalRetrievalPipeline:
         query_vector = embedded.vectors[0]
 
         # Dimension validation against text dense index
-        if self.text_pipeline.dense_index.table is not None:
-            schema = self.text_pipeline.dense_index.table.schema
+        dense_index = self.text_pipeline.dense_index
+        if dense_index is None or dense_index.table is None:
+            raise RuntimeError("Text vector index is not available")
+        if self.text_pipeline.inactive_document_ids():
+            scope = self.text_pipeline.chunk_scope_where(self.text_pipeline.resolve_scope(None))
+            where = f"({where}) AND ({scope})" if where else scope
+        if dense_index.table is not None:
+            schema = dense_index.table.schema
             vector_field = schema.field("vector")
             text_dims = getattr(vector_field.type, "list_size", len(query_vector))
             if text_dims != len(query_vector):
@@ -518,7 +533,7 @@ class MultimodalRetrievalPipeline:
                     f"embedding_dimension_mismatch: text_index={text_dims}, image_query={len(query_vector)}"
                 )
 
-        return self.text_pipeline.dense_index.search(
+        return dense_index.search(
             query_vector, top_k=top_k, where=where
         )
 
@@ -553,13 +568,13 @@ class MultimodalRetrievalPipeline:
         )
 
         scope_values = self._scope_values(document_ids)
-        image_where = self._scope_where(scope_values)
+        image_where = self._image_scope_where(scope_values)
 
         image_hits: tuple[MultimodalRetrievalHit, ...] = ()
         req_art = None
         resp_art = None
         image_degradation = None
-        if self.is_multimodal_active():
+        if image_k > 0 and self.is_multimodal_active() and (not document_ids or scope_values):
             conflict = self._image_dimension_conflict()
             vector_hits: list[MultimodalRetrievalHit] = []
             if conflict is None:
@@ -606,7 +621,9 @@ class MultimodalRetrievalPipeline:
                             p = int(th.locator["page"])
                         except Exception:
                             pass
-                    doc_pages.append((th.document_id, p or 1))
+                    owner = (th.locator or {}).get("document_id") or th.source_snapshot_id
+                    if owner:
+                        doc_pages.append((owner, p or 1))
                 page_hits = list(self.image_index.search_by_document_pages(doc_pages, top_k=image_k))
 
             # Stage 1: Intra-modal image RRF fusion between vector stream and caption stream

@@ -54,24 +54,16 @@ from conflux_weave.export_bundle import (
     render_export_markdown,
 )
 from urllib.parse import quote
-from conflux_weave.long_horizon_research import (
-    InformationGapAuditor,
-    LongHorizonSurveyWorkflow,
-    OutlinePlanner,
-    SearchGraphCrawler,
-    SurveySynthesizer,
-)
+from conflux_weave.long_horizon_research import OutlinePlanner
 from conflux_weave.paper_reading import (
     build_adaptive_reading_outline,
     build_dual_citation_graph,
-    generate_cross_paper_matrix,
-    run_paper_reading_v2,
 )
-from conflux_weave.project_tutor import (
-    audit_project_hygiene,
-    run_project_dissection_v2,
-)
+from conflux_weave.project_tutor import audit_project_hygiene
+from conflux_weave.project_tutor.source_guide import build_source_guide
 from conflux_weave.conversation_router import ConversationRouter, RouterResult
+from conflux_weave.hybrid_retrieval import PartialIndexError
+from conflux_weave.indexing import load_library_rows
 from conflux_weave.api_contracts import (
     ChatAnswerChecks,
     ChatAnswerResponse,
@@ -188,17 +180,13 @@ from conflux_weave.api_contracts import (
     TopicListResponse,
     LongHorizonSurveySubmitRequest,
     LongHorizonSurveyOutlineResponse,
-    LongHorizonSurveyReportResponse,
     PaperClassifyRequest,
     PaperClassifyResponse,
     PaperCitationGraphRequest,
     PaperCitationGraphResponse,
     CrossPaperCompareRequest,
-    CrossPaperCompareResponse,
     PaperReadingV2SubmitRequest,
-    PaperReadingV2ReportResponse,
     ProjectTutorDissectRequest,
-    ProjectTutorDissectResponse,
     ProjectHygieneAuditRequest,
     ProjectHygieneAuditResponse,
     FixtureResearchTaskRequest,
@@ -314,7 +302,7 @@ from conflux_weave.harness.orchestration import (
     UnavailableTaskRuntime,
 )
 from conflux_weave.harness.workspace import LocalWorkspaceAdapter
-from conflux_weave.paper_discovery import ArxivSearchAdapter
+from conflux_weave.paper_discovery import ARXIV_MAX_RESULTS, ArxivSearchAdapter
 from conflux_weave.documents import LocalDocumentImporter, UnsupportedDocumentError
 from conflux_weave.library_papers import (
     OpenAccessPdfFetcher,
@@ -327,7 +315,12 @@ from conflux_weave.library_papers import (
     merge_and_rank,
     paper_from_dict,
 )
-from conflux_weave.provider import OpenAICompatibleChatAdapter, ProviderConfig
+from conflux_weave.provider import (
+    ObservedProviderTransport,
+    OpenAICompatibleChatAdapter,
+    ProviderConfig,
+    ProviderConnections,
+)
 from conflux_weave.retrieval import RetrievalDocument
 from conflux_weave.runtime import (
     DurablePaperDiscoveryRuntime,
@@ -479,6 +472,7 @@ def create_app(
     enable_worker: bool = True,
     provider_effective: Any | None = None,
     search_service: Any | None = None,
+    provider_connections: ProviderConnections | None = None,
 ) -> FastAPI:
     worker_loop = worker or WorkerLoop(
         orchestrator, interval_seconds=poll_interval_seconds
@@ -496,6 +490,9 @@ def create_app(
             await worker_loop.stop()
 
     app = FastAPI(title="Conflux-Weave", version="0.0.1", lifespan=lifespan)
+    provider_connections = provider_connections or ProviderConnections()
+    text_pipeline = getattr(retrieval_pipeline, "text_pipeline", retrieval_pipeline)
+    can_index = getattr(text_pipeline, "can_index", retrieval_pipeline is not None)
     db_path = getattr(repository, "database_path", ":memory:")
     _base_dir = Path(db_path).parent if db_path and db_path != ":memory:" else Path("var") / "data"
     _reg_path = _base_dir / "projects-registry.json"
@@ -2198,139 +2195,12 @@ def create_app(
         except Exception as exc:
             return error_response(exc)
 
-    @app.post("/api/v1/research/survey/execute", response_model=LongHorizonSurveyReportResponse)
+    @app.post("/api/v1/research/survey/execute", status_code=409)
     async def execute_survey_workflow_endpoint(request: LongHorizonSurveySubmitRequest):
-        try:
-            from datetime import datetime, UTC
-            from uuid import uuid4
-            from conflux_weave.core import (
-                TaskSpec,
-                RunRecord,
-                RunStatus,
-                StepRecord,
-                StepStatus,
-                DeliveryRecord,
-                DeliveryDisposition,
-                BudgetLedger,
-            )
-
-            planner = OutlinePlanner(chat_adapter=chat_adapter)
-            auditor = InformationGapAuditor(chat_adapter=chat_adapter)
-            synthesizer = SurveySynthesizer(chat_adapter=chat_adapter)
-            crawler = SearchGraphCrawler(
-                max_sources=request.max_sources,
-                allow_network=request.allow_network,
-            )
-            wf = LongHorizonSurveyWorkflow(
-                planner=planner,
-                crawler=crawler,
-                auditor=auditor,
-                synthesizer=synthesizer,
-                repository=repository,
-            )
-
-            task_id = f"task-survey-{uuid4().hex[:12]}"
-            run_id = f"run-survey-{uuid4().hex[:12]}"
-            step_id = f"{run_id}:survey_synthesis"
-            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-            store = getattr(repository, "artifact_store", None)
-
-            # Register durable task and run in repository
-            if repository is not None and store is not None:
-                try:
-                    cfg_ref = store.put_json(
-                        {
-                            "objective": request.objective,
-                            "background_context": request.background_context,
-                            "max_sources": request.max_sources,
-                            "allow_network": request.allow_network,
-                        },
-                        producer_step_id=step_id,
-                        schema_version="conflux-weave.config.v1",
-                    )
-                    task = TaskSpec(
-                        task_id,
-                        "deep_research",
-                        {
-                            "objective": request.objective,
-                            "background_context": request.background_context,
-                            "max_sources": request.max_sources,
-                            "allow_network": request.allow_network,
-                        },
-                        requested_policy="default",
-                        idempotency_key=task_id,
-                    )
-                    budget = BudgetLedger(300, 10000, 2000, "free", 1, 0, 1)
-                    run = RunRecord(
-                        run_id,
-                        task_id,
-                        RunStatus.ACCEPTED,
-                        "long-horizon-survey-v2",
-                        config_snapshot_ref=cfg_ref.artifact_id,
-                        budget=budget,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    step = StepRecord(step_id, run_id, "publish_delivery", 1, StepStatus.PENDING)
-                    repository.submit_task(task, run, (step,))
-                    repository.transition_run(run_id, RunStatus.QUEUED, updated_at=now)
-                    repository.transition_run(run_id, RunStatus.RUNNING, updated_at=now)
-                    if run_org_store is not None:
-                        try:
-                            run_org_store.set_title(run_id, f"长程学术综述: {request.objective[:40]}")
-                        except Exception:
-                            pass
-                except Exception as reg_exc:
-                    logger.debug("Survey run registration skipped: %s", reg_exc)
-
-            report = await wf.execute(
-                objective=request.objective,
-                background_context=request.background_context,
-                max_sources=request.max_sources,
-                run_id=run_id,
-            )
-
-            # Deliver report artifact and complete run
-            if repository is not None and store is not None:
-                try:
-                    full_md = report.render_full_markdown()
-                    report_ref = store.put_bytes(
-                        full_md.encode("utf-8"),
-                        media_type="text/markdown; charset=utf-8",
-                        producer_step_id=step_id,
-                        schema_version="conflux-weave.long-horizon-survey-report.v2",
-                    )
-                    evidence_refs = tuple(
-                        s.get("source_id", "") for s in report.citations_ledger if s.get("source_id")
-                    ) or ("survey-evidence-001",)
-                    delivery = DeliveryRecord(
-                        run_id,
-                        DeliveryDisposition.COMPLETE,
-                        artifact_refs=(report_ref.artifact_id,),
-                        evidence_refs=evidence_refs,
-                        limitations=("长程深度综述研报由 LongHorizonSurveyWorkflow 自动生成并持久化归档。",),
-                        unmet_criteria=(),
-                        recovery_actions=(),
-                    )
-                    repository.publish_delivery(run_id, RunStatus.SUCCEEDED, delivery, (report_ref,))
-                except Exception as deliv_exc:
-                    logger.debug("Survey run delivery publication skipped: %s", deliv_exc)
-
-            return LongHorizonSurveyReportResponse(
-                report_id=report.report_id,
-                run_id=run_id,
-                objective=report.objective,
-                executive_summary=list(report.executive_summary),
-                sections=[s.to_dict() for s in report.sections],
-                evolution_timeline_mermaid=report.evolution_timeline_mermaid,
-                comparison_matrix_markdown=report.comparison_matrix_markdown,
-                total_word_count=report.total_word_count,
-                total_sources_cited=report.total_sources_cited,
-                citations_ledger=list(report.citations_ledger),
-                full_markdown=report.render_full_markdown(),
-            )
-        except Exception as exc:
-            return error_response(exc)
+        return {
+            "code": "survey_unavailable",
+            "message": "长程综述暂不可生成。可在「研究」中提交带证据来源的研究任务。",
+        }
 
     @app.post("/api/v1/paper-reading/classify", response_model=PaperClassifyResponse)
     async def paper_reading_classify_endpoint(request: PaperClassifyRequest):
@@ -2372,51 +2242,19 @@ def create_app(
         except Exception as exc:
             return error_response(exc)
 
-    @app.post("/api/v1/paper-reading/cross-compare", response_model=CrossPaperCompareResponse)
+    @app.post("/api/v1/paper-reading/cross-compare", status_code=409)
     async def paper_reading_cross_compare_endpoint(request: CrossPaperCompareRequest):
-        try:
-            matrix = generate_cross_paper_matrix(
-                papers=request.papers,
-                adapter=chat_adapter,
-            )
-            return CrossPaperCompareResponse(
-                entities=[e.to_dict() for e in matrix.entities],
-                dimension_matrix_markdown=matrix.dimension_matrix_markdown,
-                lineage_mermaid_timeline=matrix.lineage_mermaid_timeline,
-                synthesis_narrative=matrix.synthesis_narrative,
-            )
-        except Exception as exc:
-            return error_response(exc)
+        return {
+            "code": "cross_compare_unavailable",
+            "message": "自动生成论文对比暂不可用。可在资料库选中两份已导入正文的文档并排阅读。",
+        }
 
-    @app.post("/api/v1/paper-reading/read", response_model=PaperReadingV2ReportResponse)
+    @app.post("/api/v1/paper-reading/read", status_code=409)
     async def paper_reading_read_endpoint(request: PaperReadingV2SubmitRequest):
-        try:
-            store = getattr(repository, "artifact_store", None)
-            paper_id = request.paper_id or f"paper_{int(time.time())}"
-            report = run_paper_reading_v2(
-                paper_id=paper_id,
-                title=request.title,
-                raw_text=request.raw_text,
-                pdf_path=request.pdf_path,
-                doi=request.doi,
-                section_headings=request.section_headings,
-                artifact_store=store,
-                adapter=chat_adapter,
-                allow_network=request.allow_network,
-            )
-            return PaperReadingV2ReportResponse(
-                paper_id=report.paper_id,
-                title=report.title,
-                paradigm=report.paradigm.value,
-                outline=report.outline.to_dict(),
-                markdown_content=report.markdown_content,
-                visual_slices=[s.to_dict() for s in report.visual_slices],
-                citation_graph=report.citation_graph.to_dict() if report.citation_graph else None,
-                metadata=report.metadata,
-                created_at=report.created_at,
-            )
-        except Exception as exc:
-            return error_response(exc)
+        return {
+            "code": "paper_reading_unavailable",
+            "message": "请在资料库导入全文，打开原文或生成研读笔记。",
+        }
 
     @app.get("/api/v1/assets/{asset_id}")
     @app.get("/api/v1/assets/{asset_id}/content")
@@ -2460,33 +2298,12 @@ def create_app(
 
         return JSONResponse(status_code=404, content={"code": "asset_not_found", "message": f"Asset '{asset_id}' not found"})
 
-    @app.post("/api/v1/projects/tutor/dissect", response_model=ProjectTutorDissectResponse)
+    @app.post("/api/v1/projects/tutor/dissect", status_code=409)
     async def project_tutor_dissect_endpoint(request: ProjectTutorDissectRequest):
-        try:
-            store = getattr(repository, "artifact_store", None)
-            report = run_project_dissection_v2(
-                root_path=request.project_path,
-                project_name=request.project_name,
-                artifact_store=store,
-                adapter=chat_adapter,
-            )
-            return ProjectTutorDissectResponse(
-                project_id=report.project_id,
-                project_name=report.project_name,
-                root_path=report.root_path,
-                mental_model_summary=report.motivations.mental_model_summary,
-                decisions=[d.to_dict() for d in report.motivations.decisions],
-                topology_mermaid=report.motivations.topology_mermaid,
-                dataflow_sequence_mermaid=report.motivations.dataflow_sequence_mermaid,
-                dependency_cards=[c.to_dict() for c in report.dependency_cards],
-                walkthrough_stages=[s.to_dict() for s in report.walkthrough_stages],
-                hygiene_score=report.hygiene_report.hygiene_score,
-                executive_verdict=report.hygiene_report.executive_verdict,
-                findings_count=report.hygiene_report.total_findings_count,
-                full_markdown=report.full_markdown,
-            )
-        except Exception as exc:
-            return error_response(exc)
+        return {
+            "code": "project_dissection_unavailable",
+            "message": "架构导师报告暂不可生成。请在项目视图查看源码并提问。",
+        }
 
     @app.post("/api/v1/projects/tutor/hygiene-audit", response_model=ProjectHygieneAuditResponse)
     async def project_tutor_hygiene_audit_endpoint(request: ProjectHygieneAuditRequest):
@@ -2518,28 +2335,36 @@ def create_app(
             "active": 0,
             "failed": 0,
             "cancelled": 0,
-            "success_rate": 100,
+            "success_rate": None,
         }
         if db_path.is_file():
             try:
                 conn = sqlite3.connect(db_path)
                 cursor = conn.cursor()
-                cursor.execute("SELECT status, count(*) FROM runs WHERE deleted_at IS NULL GROUP BY status")
-                rows = cursor.fetchall()
-                state_counts = {r[0]: r[1] for r in rows}
-                total = sum(state_counts.values())
-                completed = (
-                    state_counts.get("succeeded", 0)
-                    + state_counts.get("complete", 0)
-                    + state_counts.get("completed", 0)
+                cursor.execute(
+                    """
+                    SELECT r.status, d.disposition, count(*)
+                    FROM runs AS r
+                    LEFT JOIN deliveries AS d ON d.run_id = r.run_id
+                    WHERE r.deleted_at IS NULL AND r.workflow_version != 'long-horizon-survey-v2'
+                    GROUP BY r.status, d.disposition
+                    """
                 )
-                partial = state_counts.get("partial", 0)
+                rows = cursor.fetchall()
+                state_counts: dict[str, int] = {}
+                for status, _, count in rows:
+                    state_counts[status] = state_counts.get(status, 0) + count
+                total = sum(state_counts.values())
+                completed = sum(count for status, disposition, count in rows if status == "succeeded" and disposition == "complete")
+                partial = sum(count for _, disposition, count in rows if disposition == "partial")
                 active = (
                     state_counts.get("running", 0)
                     + state_counts.get("accepted", 0)
                     + state_counts.get("working", 0)
                     + state_counts.get("queued", 0)
                     + state_counts.get("pending", 0)
+                    + state_counts.get("waiting_for_user", 0)
+                    + state_counts.get("cancelling", 0)
                 )
                 failed = (
                     state_counts.get("failed", 0)
@@ -2549,9 +2374,8 @@ def create_app(
                     state_counts.get("cancelled", 0)
                     + state_counts.get("canceled", 0)
                 )
-                success_rate = (
-                    round(((completed + partial) / total) * 100) if total > 0 else 100
-                )
+                terminal = total - active
+                success_rate = round(completed / terminal * 100) if terminal else None
                 runs_stats = {
                     "total": total,
                     "complete": completed,
@@ -2567,23 +2391,12 @@ def create_app(
             except Exception as db_err:
                 logger.warning(f"overview stats db query failed: {db_err}")
 
-        overview = await library_overview()
+        overview = await library_overview("active")
         items = overview.get("items", [])
         total_docs = len(items)
         arxiv_cnt = sum(1 for d in items if d.get("arxiv_id") or "arxiv" in str(d.get("source", "")).lower())
-        local_pdf_cnt = sum(1 for d in items if str(d.get("relative_path", "")).lower().endswith(".pdf") or d.get("media_type") == "PDF")
-        local_md_cnt = sum(1 for d in items if str(d.get("relative_path", "")).lower().endswith(".md") or d.get("media_type") == "MARKDOWN")
-
-        visual_assets_cnt = len(_asset_by_id_cache)
-        if visual_assets_cnt == 0:
-            try:
-                import lancedb
-                ldb_path = Path("var") / "acceptance" / "v0.3-s1" / "lancedb"
-                if ldb_path.is_dir():
-                    tbl = lancedb.connect(str(ldb_path)).open_table("image_assets_v1")
-                    visual_assets_cnt = len(tbl)
-            except Exception:
-                pass
+        local_pdf_cnt = sum(d.get("source_type") == "本地文档" and d.get("media_type") == "PDF" for d in items)
+        local_md_cnt = sum(d.get("source_type") == "本地文档" and d.get("media_type") == "Markdown" for d in items)
 
         return {
             "runs": runs_stats,
@@ -2592,8 +2405,8 @@ def create_app(
                 "arxiv_papers": arxiv_cnt,
                 "local_pdf": local_pdf_cnt,
                 "local_md": local_md_cnt,
-                "structured_knowledge": total_docs * 4,
-                "visual_assets": visual_assets_cnt,
+                "indexed_documents": overview["imported"],
+                "visual_assets": sum(item["asset_count"] for item in items),
             },
             "corpus_scope": config_paths.get("corpus_scope", "arxiv-oa") if config_paths else "arxiv-oa",
             "provider_ok": provider_configured,
@@ -2749,6 +2562,7 @@ def create_app(
                     input={
                         "objective": objective,
                         "max_subquestions": task.input.get("max_subquestions", 4),
+                        "document_ids": list(task.input.get("document_ids") or ()),
                         "parent_run_id": run_id,
                         "follow_up_question": request.question,
                         "conversation_id": task.input.get("conversation_id"),
@@ -3440,34 +3254,31 @@ def create_app(
     async def live_health() -> dict[str, str]:
         return {"status": "ok"}
 
+    manifest_setting = (config_paths or {}).get("corpus_manifest")
+    library_manifest = Path(manifest_setting) if manifest_setting else None
+    library_registry = _base_dir / "library-registry.json"
+
     @app.get("/api/v1/library")
-    async def library_overview(status: str = Query(default="active")):
-        manifest_path = Path((config_paths or {}).get("corpus_manifest", ""))
-        registry_path = repository.database_path.with_name("library-registry.json")
+    async def library_overview(status: str = "active"):
         try:
-            payload = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
-            registry = json.loads(registry_path.read_text(encoding="utf-8")) if registry_path.is_file() else []
-            merged_dict: dict[str, dict[str, Any]] = {}
-            for row in payload.get("files", []):
-                ident = row.get("document_id") or row.get("source_snapshot_id") or row.get("relative_path")
-                if ident:
-                    merged_dict[ident] = {**row, "_manifest_indexed": True}
-            for row in registry:
-                ident = row.get("document_id") or row.get("source_snapshot_id") or row.get("relative_path")
-                if ident:
-                    if ident in merged_dict:
-                        merged_dict[ident].update(row)
-                    else:
-                        merged_dict[ident] = row
-            rows = list(merged_dict.values())
+            rows = load_library_rows(library_manifest, library_registry)
         except (OSError, ValueError):
-            return {"total": 0, "imported": 0, "index_status": "清单不可读", "items": []}
+            return {"total": 0, "imported": 0, "index_available": False, "index_status": "清单不可读", "items": []}
+
+        dense_index = getattr(getattr(retrieval_pipeline, "text_pipeline", retrieval_pipeline), "dense_index", None)
+        indexed_ids = None
+        if dense_index is not None:
+            try:
+                indexed_ids = await asyncio.to_thread(dense_index.existing_chunk_ids)
+            except (OSError, RuntimeError, ValueError):
+                logger.exception("Could not read library index chunk IDs")
         items = []
-        for row in rows:
+        for identity, row in rows.items():
             relative = str(row.get("relative_path", ""))
             segment_count = int(row.get("segment_count", 0) or 0)
             characters = int(row.get("character_count", 0) or 0)
-            segments_ref = row.get("segments_artifact_id", "")
+            segments_ref = row.get("segments_artifact_id") or ""
+            chunk_ids: set[str] = set()
             title = row.get("title")
             stem = Path(relative).stem
             is_numeric_id = bool(re.match(r"^(?:arXiv:)?(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$", stem, re.IGNORECASE)) or stem.isdigit()
@@ -3478,6 +3289,7 @@ def create_app(
                     segments = segment_payload.get("segments", [])
                     segment_count = len(segments) or segment_count
                     characters = sum(len(str(segment.get("text", ""))) for segment in segments)
+                    chunk_ids = {segment["segment_id"] for segment in segments if segment.get("segment_id") and str(segment.get("text", "")).strip()}
                     if is_numeric_id:
                         if segments_ref in _LIBRARY_TITLE_CACHE:
                             title = _LIBRARY_TITLE_CACHE[segments_ref]
@@ -3500,8 +3312,14 @@ def create_app(
             if not title:
                 title = stem or relative
             item_status = row.get("status", "unknown")
-            if item_status == "imported" and not row.get("_manifest_indexed"):
-                item_status = "parsed"
+            indexed_count = len(chunk_ids & indexed_ids) if indexed_ids is not None else None
+            if item_status in {"imported", "knowledge_ready"}:
+                if not chunk_ids:
+                    item_status = "segments_unavailable"
+                elif indexed_count is None:
+                    item_status = "index_unavailable"
+                else:
+                    item_status = "knowledge_ready" if indexed_count == len(chunk_ids) else "index_incomplete"
             items.append({
                 "title": title,
                 "relative_path": relative,
@@ -3518,7 +3336,11 @@ def create_app(
                 "media_type": "PDF" if row.get("document_id") and (relative.lower().endswith(".pdf") or row.get("paper_id")) else "论文元数据" if row.get("paper_id") else "Markdown",
                 "status": item_status,
                 "segment_count": segment_count,
-                "chunk_count": segment_count,
+                "chunk_count": len(chunk_ids),
+                "indexed_chunk_count": indexed_count,
+                "searchable": bool(chunk_ids) and not row.get("removed_from_knowledge_base") and row.get("status") in {
+                    "parsed", "indexing", "index_failed", "imported", "knowledge_ready",
+                },
                 "character_count": characters,
                 "size_bytes": int(row.get("size_bytes", 0) or 0),
                 "source_type": row.get("source_type") or ("网络论文" if row.get("paper_id") or str(row.get("source", "")).startswith("arXiv:") or str(row.get("relative_path", "")).startswith("arXiv:") else "本地文档"),
@@ -3531,7 +3353,6 @@ def create_app(
                 "usage_records": row.get("usage_records", [])[-10:],
                 "fetch_attempts": row.get("fetch_attempts", []),
                 "fetch_failure_artifact_id": row.get("fetch_failure_artifact_id"),
-                "manifest_indexed": bool(row.get("_manifest_indexed")),
             })
         # P6-A2：文档生命周期（SQLite document_lifecycle 表），默认隐藏归档/删除
         lifecycle_map = repository.get_document_lifecycle_map()
@@ -3539,17 +3360,18 @@ def create_app(
             item["lifecycle"] = lifecycle_map.get(str(item.get("document_id") or ""), "active")
         if status in {"active", "archived", "deleted"}:
             items = [item for item in items if item["lifecycle"] == status]
-        imported = sum(1 for item in items if item["status"] == "knowledge_ready" or item.get("manifest_indexed"))
+        imported = sum(1 for item in items if item["status"] == "knowledge_ready")
         return {
             "total": len(items),
             "imported": imported,
             "processing": sum(1 for item in items if item["status"] in {"pending", "processing", "fetch_queued", "fetching", "parsing", "indexing"}),
-            "failed": sum(1 for item in items if item["status"] in {"failed", "fetch_failed", "parse_failed", "index_failed"}),
+            "failed": sum(1 for item in items if item["status"] in {"failed", "fetch_failed", "parse_failed", "index_failed", "segments_unavailable"}),
             "character_count": sum(item["character_count"] for item in items),
             "size_bytes": sum(item["size_bytes"] for item in items),
             "source_counts": {source: sum(1 for item in items if item["source_type"] == source) for source in {item["source_type"] for item in items}},
-            "index_status": f"{imported} 份资料可用于问答" if imported else "未就绪",
-            "manifest": manifest_path.name if manifest_path.is_file() else "",
+            "index_available": can_index and indexed_ids is not None,
+            "index_status": "索引不可用" if indexed_ids is None else f"{imported} 份索引完整",
+            "manifest": library_manifest.name if library_manifest and library_manifest.is_file() else "",
             "items": items,
         }
 
@@ -3579,10 +3401,10 @@ def create_app(
     ) -> dict[str, Any]:
         overview = await library_overview()
         groups = {
-            "ready": {"knowledge_ready", "imported"},
-            "metadata": {"metadata_saved", "oa_unavailable", "parsed"},
+            "ready": {"knowledge_ready"},
+            "metadata": {"metadata_saved", "oa_unavailable", "parsed", "index_incomplete", "index_unavailable"},
             "processing": {"pending", "processing", "fetch_queued", "fetching", "parsing", "indexing"},
-            "failed": {"failed", "fetch_failed", "parse_failed", "index_failed"},
+            "failed": {"failed", "fetch_failed", "parse_failed", "index_failed", "segments_unavailable"},
         }
         tokens = _query_tokens(q)
         matches = []
@@ -3626,7 +3448,7 @@ def create_app(
 
     @app.get("/api/v1/library/documents/{document_id}")
     async def library_document_detail(document_id: str) -> dict[str, Any]:
-        overview = await library_overview()
+        overview = await library_overview("all")
         item = next((row for row in overview["items"] if row.get("document_id") == document_id or row.get("paper_id") == document_id), None)
         if item is None:
             return JSONResponse(status_code=404, content={"code": "document_not_found", "message": "资料不存在。"})
@@ -3636,8 +3458,8 @@ def create_app(
         try:
             path = repository.artifact_store.path_for_digest(artifact_id.removeprefix("artifact-sha256-"))
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            return {"document_id": document_id, "segments": []}
+        except (OSError, ValueError):
+            return JSONResponse(status_code=409, content={"code": "document_segments_unavailable", "message": "无法读取原文分段。"})
         return {"document_id": document_id, "metadata": item, "segments": payload.get("segments", []), "versions": item.get("versions", [])}
 
     @app.post("/api/v1/library/documents/{document_id}/research", response_model=ResearchTaskAcceptedResponse)
@@ -3646,11 +3468,13 @@ def create_app(
         item = next((row for row in overview["items"] if row.get("document_id") == document_id or row.get("paper_id") == document_id), None)
         if item is None:
             return JSONResponse(status_code=404, content={"code": "document_not_found", "message": "资料不存在。"})
+        if not item["searchable"]:
+            return JSONResponse(status_code=422, content={"code": "document_not_searchable", "message": "资料尚无可检索的正文。"})
         title = item.get("title") or document_id
         objective = (request.objective if request else None) or f"请基于资料《{title}》开展研究，概括其核心问题、方法、证据和局限。"
         conversation_id = f"conv-{uuid4().hex}"
         try:
-            result = orchestrator.submit(TaskSubmission(task_kind="deep_research", input={"objective": objective, "conversation_id": conversation_id, "library_document_id": document_id}, requested_agent="durable_verified_research@v1"))
+            result = orchestrator.submit(TaskSubmission(task_kind="verified_paper_research", input={"objective": objective, "conversation_id": conversation_id, "document_ids": [item["document_id"]]}, requested_agent="durable_verified_research@v1"))
             if chat_service is not None:
                 chat_service.record_research_message(conversation_id, "user", objective, result.run_id)
             return ResearchTaskAcceptedResponse(task_id=result.task_id, run_id=result.run_id, created=result.created, state=query_service.get_run(result.run_id).state)
@@ -3725,6 +3549,24 @@ def create_app(
             except Exception as asset_exc:
                 pass
         return res
+
+    def add_library_text(document: Any) -> None:
+        if add := getattr(text_pipeline, "add_sparse_documents", None):
+            add(retrieval_documents(document))
+
+    def index_failure_details(error: Exception) -> tuple[str, dict[str, Any]]:
+        if isinstance(error, PartialIndexError):
+            return f"已建立 {error.added_count} 段索引，重试时继续处理剩余段。{error}", {
+                "index_added_count": error.added_count,
+                "embedding_artifacts": error.embedding_artifacts,
+            }
+        return str(error), {}
+
+    def index_registry_fields(existing: dict[str, Any], attempt: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "index_added_count": attempt.get("index_added_count", attempt.get("added_count", 0)),
+            "embedding_artifacts": [*(existing.get("embedding_artifacts") or []), *(attempt.get("embedding_artifacts") or [])],
+        }
 
     async def index_segments(source_snapshot_id: str, segments: list[dict[str, Any]]) -> dict[str, Any]:
         if retrieval_pipeline is None:
@@ -3847,7 +3689,9 @@ def create_app(
                     )
                     item["assets_artifact_id"] = art.artifact_id
                     item["asset_count"] = manifest.asset_count
-                    save_document_row(item)
+                    row = load_library_rows(library_manifest, library_registry).get(doc_id)
+                    if row is not None:
+                        save_document_row({**row, "assets_artifact_id": art.artifact_id, "asset_count": manifest.asset_count})
                     manifest_dict = manifest.to_dict()
                     _manifest_cache[art.artifact_id] = manifest_dict
                     _index_manifest_assets(manifest_dict)
@@ -4161,36 +4005,50 @@ def create_app(
 
     @app.post("/api/v1/library/documents/{document_id}/index")
     async def reindex_library_document(document_id: str) -> dict[str, Any]:
-        registry_path = repository.database_path.with_name("library-registry.json")
         try:
-            rows = json.loads(registry_path.read_text(encoding="utf-8")) if registry_path.is_file() else []
+            rows = load_library_rows(library_manifest, library_registry)
         except (OSError, ValueError):
-            rows = []
-        row = next((item for item in rows if item.get("document_id") == document_id or item.get("paper_id") == document_id), None)
+            return JSONResponse(status_code=503, content={"code": "library_unavailable", "message": "资料清单不可读。"})
+        row = rows.get(document_id) or next((item for item in rows.values() if item.get("paper_id") == document_id), None)
         if row is None:
             return JSONResponse(status_code=404, content={"code": "document_not_found", "message": "资料不存在。"})
-        artifact_id = str(row.get("segments_artifact_id", ""))
+        artifact_id = str(row.get("segments_artifact_id") or "")
         if not artifact_id.startswith("artifact-sha256-"):
             return JSONResponse(status_code=422, content={"code": "document_segments_unavailable", "message": "资料没有可用于索引的正文分段。"})
+        if not can_index:
+            return JSONResponse(status_code=503, content={"code": "index_unavailable", "message": "知识库索引服务未就绪。"})
+        # Keep previously published text in the sparse index while its vectors are repaired.
+        published = row.get("status") in {"imported", "knowledge_ready"}
         try:
             path = repository.artifact_store.path_for_digest(artifact_id.removeprefix("artifact-sha256-"))
             payload = json.loads(path.read_text(encoding="utf-8"))
-            save_document_row({**row, "status": "indexing", "error": None})
+            if not published:
+                save_document_row({**row, "status": "indexing", "error": None})
             result = await index_segments(str(row.get("source_snapshot_id") or row.get("document_id")), list(payload.get("segments", [])))
         except Exception as exc:
-            save_document_row({**row, "status": "index_failed", "error": str(exc)[:500]})
-            return JSONResponse(status_code=502, content={"code": "document_index_failed", "message": f"加入知识库失败：{exc}"})
-        save_document_row({**row, "status": "knowledge_ready", "error": None, "index_added_count": result.get("added_count", 0), "embedding_artifacts": result.get("embedding_artifacts", [])})
-        return {"status": "knowledge_ready", "document_id": row.get("document_id"), "added_count": result.get("added_count", 0)}
+            message, partial = index_failure_details(exc)
+            if partial or not published:
+                saved = {**row, "status": row["status"] if published else "index_failed", "error": message[:500]}
+                save_document_row({**saved, **(index_registry_fields(row, partial) if partial else {})})
+            return JSONResponse(status_code=502, content={"code": "document_index_failed", "message": f"加入知识库失败：{message}", "added_count": partial.get("index_added_count", 0)})
+        added = result.get("added_count", 0)
+        if added or not published:
+            ready = {**row, "status": "knowledge_ready", "error": None, **index_registry_fields(row, result)}
+            ready.pop("removed_from_knowledge_base", None)
+            save_document_row(ready)
+        return {"status": "knowledge_ready", "document_id": row.get("document_id"), "added_count": added}
 
     @app.post("/api/v1/library/documents/batch")
     async def batch_library_documents(request: LibraryBatchRequest) -> dict[str, Any]:
         """Apply one explicit lifecycle action to a bounded set of documents."""
-        registry_path, rows = paper_registry()
         requested = tuple(dict.fromkeys(item.strip() for item in request.document_ids if item.strip()))
         if not requested:
             return JSONResponse(status_code=422, content={"code": "document_ids_empty", "message": "至少选择一份资料。"})
-        selected = [row for row in rows if row.get("document_id") in requested or row.get("paper_id") in requested]
+        try:
+            rows = load_library_rows(library_manifest, library_registry)
+        except (OSError, ValueError):
+            return JSONResponse(status_code=503, content={"code": "library_unavailable", "message": "资料清单不可读。"})
+        selected = [row for identity, row in rows.items() if identity in requested or row.get("paper_id") in requested]
         if not selected:
             return JSONResponse(status_code=404, content={"code": "document_not_found", "message": "未找到可操作的资料。"})
         if request.action == "remove":
@@ -4265,14 +4123,16 @@ def create_app(
             row["assets_artifact_id"] = imported.assets_artifact.artifact_id
             row["asset_count"] = len(getattr(imported, "assets", ()))
         save_document_row(row)
-        if retrieval_pipeline is None:
-            return {"status": "parsed", "document_id": imported.document_id, "source_snapshot_id": imported.source_snapshot.source_id, "segment_count": len(imported.segments), "media_type": imported.media_type, "message": "文档已解析，但知识库索引服务未就绪。"}
+        add_library_text(imported)
+        if not can_index:
+            return {"status": "parsed", "document_id": imported.document_id, "source_snapshot_id": imported.source_snapshot.source_id, "segment_count": len(imported.segments), "media_type": imported.media_type, "message": "文档已解析，可搜索原文。向量索引服务未就绪。"}
         save_document_row({**row, "status": "indexing"})
         try:
             index_result = await index_document(imported)
         except Exception as exc:
-            save_document_row({**row, "status": "index_failed", "error": str(exc)[:500]})
-            return JSONResponse(status_code=502, content={"code": "document_index_failed", "message": f"文档已解析，但加入知识库失败：{exc}", "document_id": imported.document_id})
+            message, partial = index_failure_details(exc)
+            save_document_row({**row, "status": "index_failed", "error": message[:500], **partial})
+            return JSONResponse(status_code=502, content={"code": "document_index_failed", "message": f"文档已解析，但加入知识库失败：{message}", "document_id": imported.document_id, "added_count": partial.get("index_added_count", 0)})
         save_document_row({**row, "status": "knowledge_ready", "index_added_count": index_result.get("added_count", 0), "embedding_artifacts": index_result.get("embedding_artifacts", [])})
         return {"status": "knowledge_ready", "document_id": imported.document_id, "source_snapshot_id": imported.source_snapshot.source_id, "segment_count": len(imported.segments), "media_type": imported.media_type}
 
@@ -4319,6 +4179,7 @@ def create_app(
                         text_hits_count=len(run.text_run.final.hits) if run.text_run else 0,
                         image_hits_count=len(run.image_hits),
                         fusion_strategy=run.fusion_strategy,
+                        dense_unavailable_reason=getattr(run.text_run, "dense_unavailable_reason", None),
                         fused_hits=hit_responses,
                     )
             text_run = await asyncio.to_thread(retrieval_pipeline.search, query)
@@ -4339,6 +4200,7 @@ def create_app(
                 text_hits_count=len(text_run.final.hits),
                 image_hits_count=0,
                 fusion_strategy="text_only",
+                dense_unavailable_reason=getattr(text_run, "dense_unavailable_reason", None),
                 fused_hits=hit_responses,
             )
         except Exception as exc:
@@ -4541,7 +4403,7 @@ def create_app(
                 arxiv_failures = []
                 for search_query in retrieval_queries:
                     try:
-                        result = await asyncio.to_thread(adapter.search, search_query, max_results=source_max_results)
+                        result = await asyncio.to_thread(adapter.search, search_query, max_results=min(source_max_results, ARXIV_MAX_RESULTS))
                         arxiv_cache_hits += int(result.cache_hit)
                         converted = [arxiv_record(paper, rank) for rank, paper in enumerate(result.papers)]
                         converted = [paper for paper in converted if (not year_from or (paper.year or 0) >= year_from) and (not year_to or (paper.year or 9999) <= year_to) and (not oa_only or paper.is_oa)]
@@ -4678,15 +4540,18 @@ def create_app(
         if getattr(document, "assets_artifact", None) is not None:
             indexed_values["assets_artifact_id"] = document.assets_artifact.artifact_id
             indexed_values["asset_count"] = len(getattr(document, "assets", ()))
-        if retrieval_pipeline is None:
+        if not can_index:
             save_paper_row(paper, "parsed", **indexed_values)
-            return {"status": "parsed", "paper_id": paper.paper_id, "document_id": document.document_id, "segment_count": len(document.segments), "character_count": character_count, "message": "论文已解析，但知识库索引服务未就绪。"}
+            add_library_text(document)
+            return {"status": "parsed", "paper_id": paper.paper_id, "document_id": document.document_id, "segment_count": len(document.segments), "character_count": character_count, "message": "论文已解析，可搜索原文。向量索引服务未就绪。"}
         save_paper_row(paper, "indexing", **indexed_values)
+        add_library_text(document)
         try:
             index_result = await index_document(document)
         except Exception as exc:
-            save_paper_row(paper, "index_failed", error=str(exc)[:500], **indexed_values)
-            return JSONResponse(status_code=502, content={"code": "paper_index_failed", "message": f"论文已解析，但加入知识库失败：{exc}", "paper_id": paper.paper_id, "document_id": document.document_id})
+            message, partial = index_failure_details(exc)
+            save_paper_row(paper, "index_failed", error=message[:500], **indexed_values, **partial)
+            return JSONResponse(status_code=502, content={"code": "paper_index_failed", "message": f"论文已解析，但加入知识库失败：{message}", "paper_id": paper.paper_id, "document_id": document.document_id, "added_count": partial.get("index_added_count", 0)})
         save_paper_row(paper, "knowledge_ready", index_added_count=index_result.get("added_count", 0), embedding_artifacts=index_result.get("embedding_artifacts", []), **indexed_values)
         return {"status": "knowledge_ready", "paper_id": paper.paper_id, "document_id": document.document_id, "segment_count": len(document.segments), "character_count": character_count}
 
@@ -4789,9 +4654,9 @@ def create_app(
     )
     async def test_provider_config(request: ProviderConfigTestRequest):
         stored = _read_values(dotenv_path) if dotenv_path else {}
-        base_url = request.base_url or stored.get("CONFLUX_WEAVE_PROVIDER_BASE_URL", "")
-        api_key = request.api_key or stored.get("CONFLUX_WEAVE_PROVIDER_API_KEY", "")
-        model = request.model or stored.get("CONFLUX_WEAVE_PROVIDER_MODEL", "")
+        base_url = request.base_url or stored.get("CONFLUX_WEAVE_PROVIDER_BASE_URL") or getattr(provider_effective, "base_url", "")
+        api_key = request.api_key or stored.get("CONFLUX_WEAVE_PROVIDER_API_KEY") or getattr(provider_effective, "api_key", "")
+        model = request.model or stored.get("CONFLUX_WEAVE_PROVIDER_MODEL") or getattr(provider_effective, "model", "")
         embedding_model = (
             request.embedding_model
             or stored.get("CONFLUX_WEAVE_PROVIDER_EMBEDDING_MODEL", "")
@@ -4806,6 +4671,16 @@ def create_app(
                 ok=False,
                 message="请先完整填写：" + "、".join(missing) + "。",
             )
+        same_endpoint = bool(
+            provider_effective is not None
+            and provider_effective.base_url == base_url.strip().rstrip("/")
+            and provider_effective.api_key == api_key.strip()
+        )
+        same_chat = same_endpoint and provider_effective.model == model.strip()
+        effective_embedding = getattr(getattr(text_pipeline, "embedding", None), "model", None)
+        if not embedding_model and same_endpoint and effective_embedding:
+            embedding_model = effective_embedding
+        same_embedding = same_endpoint and embedding_model == effective_embedding
         embedding_probe: ProviderEmbeddingProbe | None = None
         if embedding_model:
             # B1：配置了 embedding 模型时同步探测 /embeddings 连通性；
@@ -4824,6 +4699,7 @@ def create_app(
                         api_key=api_key.strip(),
                         model=model.strip(),
                         embedding_model=embedding_model,
+                        ipv4_route=provider_effective.ipv4_route if same_endpoint else None,
                     ),
                     timeout_seconds=20.0,
                 )
@@ -4847,6 +4723,8 @@ def create_app(
                     ok=False,
                     message=str(exc) or "Embedding 连接失败。",
                 )
+            if same_embedding:
+                provider_connections.record("embedding", bool(embedding_probe.ok), None if embedding_probe.ok else "probe_failed")
         try:
             from conflux_weave.provider import OpenAICompatibleChatAdapter, ProviderConfig
 
@@ -4854,6 +4732,7 @@ def create_app(
                 base_url=base_url.strip().rstrip("/"),
                 api_key=api_key.strip(),
                 model=model.strip(),
+                ipv4_route=provider_effective.ipv4_route if same_endpoint else None,
             )
             adapter = OpenAICompatibleChatAdapter(
                 repository.artifact_store,
@@ -4871,6 +4750,8 @@ def create_app(
                 producer_step_id="step-provider-config-test",
             )
             latency_ms = int((time.monotonic() - started) * 1000)
+            if same_chat:
+                provider_connections.record("chat", True)
             return ProviderConfigTestResponse(
                 ok=True,
                 message="模型服务可连通。",
@@ -4878,6 +4759,8 @@ def create_app(
                 embedding=embedding_probe,
             )
         except Exception as exc:
+            if same_chat:
+                provider_connections.record("chat", False, getattr(exc, "code", "probe_failed"))
             return ProviderConfigTestResponse(ok=False, message=str(exc) or "连接失败。", embedding=embedding_probe)
 
     @app.get(
@@ -5031,7 +4914,7 @@ def create_app(
 
         # 2. Library lookup by document_id or path
         if not doc_path:
-            overview = await library_overview()
+            overview = await library_overview("all")
             items = overview.get("items", [])
             search_keys = [k for k in (request.document_id, request.path) if k]
             target_item = None
@@ -5043,7 +4926,6 @@ def create_app(
                         or it.get("record_id") == key
                         or it.get("paper_id") == key
                         or it.get("relative_path") == key
-                        or str(key).endswith(str(it.get("relative_path", "")))
                     ),
                     None,
                 )
@@ -5134,6 +5016,8 @@ def create_app(
 
         try:
             imported = await asyncio.to_thread(importer.import_path, doc_path, suffix=doc_suffix)
+            if not imported.segments:
+                return JSONResponse(status_code=422, content={"code": "fulltext_unavailable", "message": "该文档没有可分析的正文。"})
             note = await asyncio.to_thread(
                 doc_agent.analyze_document,
                 imported,
@@ -5945,6 +5829,13 @@ def create_app(
             items=tuple(n.to_dict() for n in nodes),
         )
 
+    @app.get("/api/v1/projects/{project_id}/source-guide")
+    async def project_source_guide(project_id: str):
+        project = _get_project_store().get_project(project_id)
+        if project is None:
+            return JSONResponse(status_code=404, content={"code": "project_not_found", "message": "项目不存在。"})
+        return await asyncio.to_thread(build_source_guide, project)
+
     @app.get("/api/v1/projects/{project_id}/file", response_model=ProjectFileContentResponse)
     async def get_project_file_endpoint(project_id: str, path: str = Query(..., min_length=1)):
         store = _get_project_store()
@@ -6666,7 +6557,15 @@ def create_app(
 
     @app.get("/api/v1/health/ready")
     async def ready_health():
-        return query_service.readiness(provider_configured=provider_configured)
+        services = {
+            "chat": provider_connections.status("chat", configured=provider_configured and chat_service is not None),
+            "embedding": provider_connections.status("embedding", configured=can_index),
+        }
+        health = query_service.readiness(
+            provider_configured=provider_configured,
+            provider_verified=all(item["status"] == "reachable" for item in services.values()),
+        )
+        return health.model_copy(update={"model_services": services})
 
     workbench_dist = WORKBENCH_ROOT / "dist"
     workbench_dist_assets = workbench_dist / "assets"
@@ -6760,6 +6659,7 @@ class LocalRuntimeStack:
         provider_configured: bool,
         provider_effective: Any | None = None,
         search_service: Any | None = None,
+        provider_connections: ProviderConnections | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.repository = repository
@@ -6771,6 +6671,7 @@ class LocalRuntimeStack:
         self.provider_effective = provider_effective
         # A1：SQLite FTS5 全局搜索服务（API 路由与写入点钩子共用）。
         self.search_service = search_service
+        self.provider_connections = provider_connections
 
 
 def build_research_runtimes(
@@ -6795,6 +6696,26 @@ def build_research_runtimes(
     retrieval_pipeline = None
     fixture_runtime = ResearchFixtureRuntime(repository, store, workspace)
     provider_effective = None
+    provider_connections = ProviderConnections()
+    from conflux_weave.hybrid_retrieval import HybridRetrievalPipeline
+    from conflux_weave.indexing import LanceDBDenseIndex, load_chunks
+    from conflux_weave.multimodal_retrieval import MultimodalRetrievalPipeline
+
+    def inactive_document_ids() -> set[str]:
+        return {document_id for document_id, state in repository.get_document_lifecycle_map().items() if state != "active"}
+
+    library_registry = repository.database_path.with_name("library-registry.json")
+    library_revision = None
+
+    def changed_library_chunks():
+        nonlocal library_revision
+        revision = tuple(path.stat().st_mtime_ns if path.is_file() else None for path in (corpus_manifest, library_registry))
+        if revision == library_revision:
+            return None
+        documents = load_chunks(corpus_manifest, store, library_registry)
+        library_revision = revision
+        return documents
+
     try:
         config = ProviderConfig.from_environment(dotenv_path)
     except Exception:
@@ -6813,18 +6734,18 @@ def build_research_runtimes(
         )
         chat_service = None
     else:
+        chat_transport = ObservedProviderTransport(config, provider_connections, "chat")
+        chat_adapter = OpenAICompatibleChatAdapter(store, config, transport=chat_transport)
         paper_runtime = LegacyPaperRuntimeAdapter(
             DurablePaperDiscoveryRuntime(
                 repository,
                 store,
                 ArxivSearchAdapter(store),
-                OpenAICompatibleChatAdapter(store, config),
+                chat_adapter,
             )
         )
         provider_configured = True
         try:
-            from conflux_weave.hybrid_retrieval import HybridRetrievalPipeline
-            from conflux_weave.indexing import LanceDBDenseIndex, load_chunks
             from conflux_weave.managed_research import ManagedVerifiedResearchWorkflow
             from conflux_weave.provider import (
                 OpenAICompatibleEmbeddingAdapter,
@@ -6832,16 +6753,18 @@ def build_research_runtimes(
             )
             from conflux_weave.research_agents import VerifiedResearchWorkflow
 
-            documents = load_chunks(
-                corpus_manifest,
-                store,
-                repository.database_path.with_name("library-registry.json"),
-            )
+            documents = changed_library_chunks() or ()
             text_pipeline = HybridRetrievalPipeline(
                 documents,
                 LanceDBDenseIndex(lancedb_root, table_name="paper_chunks"),
-                OpenAICompatibleEmbeddingAdapter(store, config),
-                OpenAICompatibleRerankerAdapter(store, config),
+                OpenAICompatibleEmbeddingAdapter(
+                    store, config,
+                    transport=ObservedProviderTransport(config, provider_connections, "embedding"),
+                    timeout_seconds=60.0,
+                ),
+                OpenAICompatibleRerankerAdapter(store, config, timeout_seconds=25.0),
+                inactive_document_ids=inactive_document_ids,
+                refresh_documents=changed_library_chunks,
             )
 
             # Multimodal Pipeline integration (P2.1 & P2.2)
@@ -6850,7 +6773,6 @@ def build_research_runtimes(
                 OpenAICompatibleImageEmbeddingAdapter,
             )
             from conflux_weave.multimodal_retrieval import (
-                MultimodalRetrievalPipeline,
                 is_multimodal_env_enabled,
             )
 
@@ -6892,13 +6814,13 @@ def build_research_runtimes(
             verified = VerifiedResearchWorkflow(
                 store,
                 retrieval,
-                OpenAICompatibleChatAdapter(store, config),
+                chat_adapter,
                 corpus_scope=f"corpus manifest {corpus_manifest}",
             )
             managed = ManagedVerifiedResearchWorkflow(
                 store,
                 verified,
-                OpenAICompatibleChatAdapter(store, config),
+                chat_adapter,
             )
             try:
                 from conflux_weave.deep_research import (
@@ -6908,7 +6830,7 @@ def build_research_runtimes(
 
                 deep_workflow = DeepResearchWorkflow(
                     store,
-                    OpenAICompatibleChatAdapter(store, config),
+                    chat_adapter,
                     GPTResearcherBridge(config, retrieval),
                     code_revision=_code_revision(),
                 )
@@ -6938,11 +6860,24 @@ def build_research_runtimes(
                 task_kinds=("verified_paper_research", "managed_verified_research", "deep_research"),
                 message=f"Research corpus or LanceDB is unavailable: {exc}",
             )
+        provider_effective = config
+    if retrieval_pipeline is None:
+        try:
+            library_revision = None
+            documents = changed_library_chunks() or ()
+            retrieval_pipeline = MultimodalRetrievalPipeline(
+                HybridRetrievalPipeline(
+                    documents, None, None, None,
+                    inactive_document_ids=inactive_document_ids,
+                    refresh_documents=changed_library_chunks,
+                ),
+                enabled=False,
+            )
+        except (OSError, ValueError):
+            logger.exception("Could not open the library for keyword retrieval")
+    if provider_effective is not None:
         chat_service = ChatService(
-            OpenAICompatibleChatAdapter(store, config),
-            database,
-            retrieval=retrieval_pipeline,
-            artifact_store=store,
+            chat_adapter, database, retrieval=retrieval_pipeline, artifact_store=store,
         )
         chat_service.on_message_persisted = lambda message: search_service.index_chat_message(
             message_id=message.message_id,
@@ -6951,7 +6886,6 @@ def build_research_runtimes(
             created_at=message.created_at,
             run_id=message.run_id,
         )
-        provider_effective = config
     orchestrator = CompositeOrchestrator(
         repository,
         (fixture_runtime, paper_runtime, research_runtime),
@@ -6965,6 +6899,7 @@ def build_research_runtimes(
         provider_configured=provider_configured,
         provider_effective=provider_effective,
         search_service=search_service,
+        provider_connections=provider_connections,
     )
 
 
@@ -7005,6 +6940,7 @@ def build_local_app(
         enable_worker=enable_worker,
         provider_effective=stack.provider_effective,
         search_service=stack.search_service,
+        provider_connections=stack.provider_connections,
     )
 
 

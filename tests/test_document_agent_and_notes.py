@@ -401,38 +401,13 @@ def test_english_document_analysis_generates_authoritative_chinese_notes(tmp_pat
 
     note = agent.analyze_document(imported, focus="自注意力与全局长程依赖建模")
     assert note.version == 1
-    # Verify executive summary is in Chinese
     assert "自注意力与全局长程依赖建模" in note.executive_summary
-    assert "核心理论机制" in note.executive_summary
-
-    # Verify headings are translated into authoritative academic Chinese
-    titles = [s.title for s in note.sections]
-    assert any("研究背景" in t for t in titles)
-    assert any("模型架构" in t or "系统架构" in t for t in titles)
-    assert any("实验验证" in t or "性能评测" in t for t in titles)
-
-    # Verify section content has structured Chinese analysis
-    for s in note.sections:
-        assert len(s.content) > 20
-
-    # Verify key concepts contain authoritative bilingual definitions
-    concept_terms = [c["term"] for c in note.key_concepts]
-    assert any("Transformer" in t for t in concept_terms)
-    assert any("Self-Attention" in t or "自注意力" in t for t in concept_terms)
-
-    # Verify technical methods, innovations, and comparison tables in v1 note
-    assert any("技术方法与系统架构深度解析" in s.content for s in note.sections)
-    assert any("核心技术创新点与范式突破" in s.content for s in note.sections)
-    assert any("技术机制与架构对比矩阵" in s.content for s in note.sections)
-
-    # Verify Markdown table parsed into HTML <table> in HTML view
-    assert "<table" in note.html_content
-    assert "<thead" in note.html_content
-    assert "<th" in note.html_content
-    assert "<tbody" in note.html_content
-    assert "<td" in note.html_content
-    assert "note-table-wrapper" in note.html_content
-    assert "note-table" in note.html_content
+    assert "原文摘录" in note.executive_summary
+    assert note.key_concepts == ()
+    source_text = {segment.segment_id: segment.text for segment in imported.segments}
+    for section in note.sections:
+        assert section.content == "\n\n".join(source_text[segment_id] for segment_id in section.source_segments)
+        assert section.citations == section.source_segments
 
 
 def test_markdown_table_and_rich_html_rendering(tmp_path: Path) -> None:

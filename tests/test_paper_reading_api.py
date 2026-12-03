@@ -129,12 +129,8 @@ def test_paper_reading_api_endpoints(tmp_path: Path) -> None:
             ]
         },
     )
-    assert resp_compare.status_code == 200, resp_compare.text
-    data_compare = resp_compare.json()
-    assert len(data_compare["entities"]) == 3
-    assert "| 对比维度 |" in data_compare["dimension_matrix_markdown"]
-    assert "```mermaid" in data_compare["lineage_mermaid_timeline"]
-    assert "跨文献技术演进" in data_compare["synthesis_narrative"]
+    assert resp_compare.status_code == 409, resp_compare.text
+    assert resp_compare.json()["code"] == "cross_compare_unavailable"
 
     # 4. Test read endpoint
     resp_read = client.post(
@@ -146,10 +142,5 @@ def test_paper_reading_api_endpoints(tmp_path: Path) -> None:
             "allow_network": False,
         },
     )
-    assert resp_read.status_code == 200, resp_read.text
-    data_read = resp_read.json()
-    assert data_read["paper_id"] == "api_test_read"
-    assert data_read["paradigm"] == "algorithm_architecture"
-    assert len(data_read["outline"]["chapters"]) == 5
-    assert len(data_read["markdown_content"]) > 1000
-    assert len(data_read["visual_slices"]) == 0
+    assert resp_read.status_code == 409, resp_read.text
+    assert resp_read.json()["code"] == "paper_reading_unavailable"
